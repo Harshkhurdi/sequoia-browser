@@ -1,0 +1,747 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		01D5EF9AC8EE89AEED9F15BD /* PreferencesStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F9F39569A72CE39BBA78A75 /* PreferencesStore.swift */; };
+		0898B984953ACB01725CFFE0 /* CommandPaletteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A441788712ACA2A74797C47 /* CommandPaletteView.swift */; };
+		0EAB20BFF32F1E22DC7CF2AB /* URLResolverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C15C8B4EAE24C85F0A9AD51 /* URLResolverTests.swift */; };
+		15F73D5A94B911FFFF3F6ACB /* BrowserSettingsSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D40C8A9CA532D687FE1C6210 /* BrowserSettingsSheetView.swift */; };
+		16E64A313D342788C1249312 /* VerticalSidebarChromeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8433209F430D22866F2C3A5 /* VerticalSidebarChromeView.swift */; };
+		1818437039ADCD45F0278FCA /* WebViewRegistryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 322A96E5DD4E5A83082DEF91 /* WebViewRegistryTests.swift */; };
+		1B0465E5F9AF544C05D4064C /* BookmarksPopoverView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B19D143BA2647885D5867AEC /* BookmarksPopoverView.swift */; };
+		2204A2046F8876056616C8F5 /* DesignTokensAndLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD188FB77F60B7E304C67504 /* DesignTokensAndLayoutTests.swift */; };
+		268B30876CF4BA56AF08EAA3 /* BrowserShellView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68CFF27A27FE0F94C9EC08E7 /* BrowserShellView.swift */; };
+		28BCB866C1E359FA9555CF3B /* TabStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4EA123DE1CB7253A0EAC6269 /* TabStore.swift */; };
+		2BED8D2B5173DE7C86EC2D6C /* FixtureEnvironment.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE472AAE113D5B02865DE63B /* FixtureEnvironment.swift */; };
+		2F0CB08DDBC801804674A4F8 /* Phase2LayoutContinuityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4F1364D2A32822366EDEDA0 /* Phase2LayoutContinuityTests.swift */; };
+		2FF7C645507ADCEA0018558E /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = 3546B10D91CD2FC4D47FB268 /* AppIcon.icns */; };
+		36DA42E8B8DE78666EB56224 /* ClassicTopChromeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01D5415A384E404AD14075AC /* ClassicTopChromeView.swift */; };
+		419DF2FC064E3E26C0013234 /* LoopbackFixtureServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60CB389922806420E691C5D5 /* LoopbackFixtureServer.swift */; };
+		425C9397A585450BEF8191E6 /* BrowserDatabaseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 006CB55F2CEB825332E2DE09 /* BrowserDatabaseTests.swift */; };
+		441634C75ACCD85CDADF3006 /* SequoiaBrowserApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB4A05F34C1FAD35A6A07FDB /* SequoiaBrowserApp.swift */; };
+		44B1084BFF13C8B916A11A76 /* DownloadManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 998F14A120DA0C4B78B938A4 /* DownloadManager.swift */; };
+		45C9AD5E31FCA11A4FD70AA3 /* TabStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D590310FC77037885F9F295F /* TabStoreTests.swift */; };
+		564D004FC4E4ADD8F8750438 /* WebViewRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 698DFFFFB174096AC64348B1 /* WebViewRegistry.swift */; };
+		61DD5A4661726368ADC2D83D /* SequoiaDesignTokens.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5F280B7A7EB4E97532E51C4 /* SequoiaDesignTokens.swift */; };
+		68884378F5DA73086ED223C8 /* SequoiaBrowserSmokeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 304624AC07FBE7B3754F5262 /* SequoiaBrowserSmokeTests.swift */; };
+		6B9AF5E18B96A743E2B72668 /* Phase3WebKitFeaturesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0331716B7235553447FD4445 /* Phase3WebKitFeaturesTests.swift */; };
+		74CAA945996066E78FAAC744 /* CommandSearchEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF3140F5C9533555E0700658 /* CommandSearchEngine.swift */; };
+		80E73795938BB9836842EB70 /* Contracts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77CC7BFF1FB5316ABC1C5234 /* Contracts.swift */; };
+		82DFB9A5BDDCF22EDF4742E7 /* BrowserDatabase.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84DF138A21B873DD3966967B /* BrowserDatabase.swift */; };
+		858864AD424DCD7CA87A4FD8 /* WebViewHostView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC7CC0436073C936ADAF54BA /* WebViewHostView.swift */; };
+		8B9DE0B65D7C03D28D35DE16 /* VibrancyBackdropView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0DD0DDCBAB84DCC6A9C86BD /* VibrancyBackdropView.swift */; };
+		8C87B52E73F87C1D64CB4A07 /* Phase1BrowserIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCF10790E7FA9AD78BA5AAF8 /* Phase1BrowserIntegrationTests.swift */; };
+		8E14AB908BF4F2C64CAC28CE /* StartPageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0B3663881533E894EB12DC /* StartPageView.swift */; };
+		96E1992821B4A67DB0EF352A /* DownloadsPopoverView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 726917985D33EB379A04506D /* DownloadsPopoverView.swift */; };
+		A6C3A1CEBACA380B28D81CE1 /* FindBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DE02B399159D98CEC5FEB39 /* FindBarView.swift */; };
+		AF1A891BE5F82194CF7476AC /* CommandSearchEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81C6B2E797E2A365F104DF58 /* CommandSearchEngineTests.swift */; };
+		B157C10F71794F7AD6223D02 /* PrivacyBoundary.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDBC0306153F8B92F12B68DD /* PrivacyBoundary.swift */; };
+		B187147892CFF034707A5495 /* GRDB in Frameworks */ = {isa = PBXBuildFile; productRef = 6F5409FE0AF9B39E50273480 /* GRDB */; };
+		B3D1168BB57C4D208F5C1775 /* BrowserEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D51BFC7C8575E3DB5A7399C /* BrowserEngine.swift */; };
+		B71E0EFE1C4A128E7E2ED066 /* Phase3PersistenceAndPrivacyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AC2E17EEC485399132FDC3D /* Phase3PersistenceAndPrivacyTests.swift */; };
+		B813EE07F0D87C1FF7A22256 /* FTSQueryBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0771C92D536B2FA85A8DD2D /* FTSQueryBuilder.swift */; };
+		BB026B9997838F89DE1AAA70 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF6D90182089E5FD4EE37724 /* Models.swift */; };
+		BF1B292C142CACC71FB8CEA4 /* CompactTopChromeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 899C10FE4D0A95CD24700629 /* CompactTopChromeView.swift */; };
+		D250624FF46398A96A3BD87A /* Phase3ControlsUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1B9031BABF266ACDA2F1FFC /* Phase3ControlsUITests.swift */; };
+		E69E9B927391EF51EC251F66 /* BrandLogoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5831DF1DC64E1051BFEC8E3E /* BrandLogoView.swift */; };
+		EB5210C93BAB5DBA68C40027 /* AddressBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AFD5AB77FEB1EA647D6F7EDE /* AddressBarView.swift */; };
+		FBF26E3288CD21E04B010B7E /* URLResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0E990129B3CD9B063610D9F /* URLResolver.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		B09E1F082FEDF00FC6373AF3 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 42AE2EF107094AAC2097348E /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 9F2BC2120EDDEF5DA270569B;
+			remoteInfo = SequoiaBrowser;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		006CB55F2CEB825332E2DE09 /* BrowserDatabaseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserDatabaseTests.swift; sourceTree = "<group>"; };
+		01D5415A384E404AD14075AC /* ClassicTopChromeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClassicTopChromeView.swift; sourceTree = "<group>"; };
+		0331716B7235553447FD4445 /* Phase3WebKitFeaturesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Phase3WebKitFeaturesTests.swift; sourceTree = "<group>"; };
+		1C15C8B4EAE24C85F0A9AD51 /* URLResolverTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = URLResolverTests.swift; sourceTree = "<group>"; };
+		2DE02B399159D98CEC5FEB39 /* FindBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FindBarView.swift; sourceTree = "<group>"; };
+		304624AC07FBE7B3754F5262 /* SequoiaBrowserSmokeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SequoiaBrowserSmokeTests.swift; sourceTree = "<group>"; };
+		322A96E5DD4E5A83082DEF91 /* WebViewRegistryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebViewRegistryTests.swift; sourceTree = "<group>"; };
+		3546B10D91CD2FC4D47FB268 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; };
+		3AC2E17EEC485399132FDC3D /* Phase3PersistenceAndPrivacyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Phase3PersistenceAndPrivacyTests.swift; sourceTree = "<group>"; };
+		4EA123DE1CB7253A0EAC6269 /* TabStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabStore.swift; sourceTree = "<group>"; };
+		5831DF1DC64E1051BFEC8E3E /* BrandLogoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrandLogoView.swift; sourceTree = "<group>"; };
+		60CB389922806420E691C5D5 /* LoopbackFixtureServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoopbackFixtureServer.swift; sourceTree = "<group>"; };
+		68CFF27A27FE0F94C9EC08E7 /* BrowserShellView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserShellView.swift; sourceTree = "<group>"; };
+		698DFFFFB174096AC64348B1 /* WebViewRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebViewRegistry.swift; sourceTree = "<group>"; };
+		726917985D33EB379A04506D /* DownloadsPopoverView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadsPopoverView.swift; sourceTree = "<group>"; };
+		77CC7BFF1FB5316ABC1C5234 /* Contracts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Contracts.swift; sourceTree = "<group>"; };
+		81C6B2E797E2A365F104DF58 /* CommandSearchEngineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandSearchEngineTests.swift; sourceTree = "<group>"; };
+		84DF138A21B873DD3966967B /* BrowserDatabase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserDatabase.swift; sourceTree = "<group>"; };
+		899C10FE4D0A95CD24700629 /* CompactTopChromeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompactTopChromeView.swift; sourceTree = "<group>"; };
+		8D51BFC7C8575E3DB5A7399C /* BrowserEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserEngine.swift; sourceTree = "<group>"; };
+		8F9F39569A72CE39BBA78A75 /* PreferencesStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreferencesStore.swift; sourceTree = "<group>"; };
+		998F14A120DA0C4B78B938A4 /* DownloadManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadManager.swift; sourceTree = "<group>"; };
+		9A441788712ACA2A74797C47 /* CommandPaletteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandPaletteView.swift; sourceTree = "<group>"; };
+		A0DD0DDCBAB84DCC6A9C86BD /* VibrancyBackdropView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VibrancyBackdropView.swift; sourceTree = "<group>"; };
+		A0E990129B3CD9B063610D9F /* URLResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = URLResolver.swift; sourceTree = "<group>"; };
+		A30FB4998EDDB830F588DE63 /* SequoiaBrowser.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SequoiaBrowser.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA0B3663881533E894EB12DC /* StartPageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StartPageView.swift; sourceTree = "<group>"; };
+		AE472AAE113D5B02865DE63B /* FixtureEnvironment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FixtureEnvironment.swift; sourceTree = "<group>"; };
+		AF3140F5C9533555E0700658 /* CommandSearchEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandSearchEngine.swift; sourceTree = "<group>"; };
+		AFD5AB77FEB1EA647D6F7EDE /* AddressBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddressBarView.swift; sourceTree = "<group>"; };
+		B19D143BA2647885D5867AEC /* BookmarksPopoverView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookmarksPopoverView.swift; sourceTree = "<group>"; };
+		B8433209F430D22866F2C3A5 /* VerticalSidebarChromeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VerticalSidebarChromeView.swift; sourceTree = "<group>"; };
+		BDBC0306153F8B92F12B68DD /* PrivacyBoundary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivacyBoundary.swift; sourceTree = "<group>"; };
+		CB4A05F34C1FAD35A6A07FDB /* SequoiaBrowserApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SequoiaBrowserApp.swift; sourceTree = "<group>"; };
+		CF6D90182089E5FD4EE37724 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		D1B9031BABF266ACDA2F1FFC /* Phase3ControlsUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Phase3ControlsUITests.swift; sourceTree = "<group>"; };
+		D40C8A9CA532D687FE1C6210 /* BrowserSettingsSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserSettingsSheetView.swift; sourceTree = "<group>"; };
+		D590310FC77037885F9F295F /* TabStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabStoreTests.swift; sourceTree = "<group>"; };
+		E5F280B7A7EB4E97532E51C4 /* SequoiaDesignTokens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SequoiaDesignTokens.swift; sourceTree = "<group>"; };
+		E82114C4452BB7D090F7C964 /* SequoiaBrowserTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = SequoiaBrowserTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		EC7CC0436073C936ADAF54BA /* WebViewHostView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebViewHostView.swift; sourceTree = "<group>"; };
+		F0771C92D536B2FA85A8DD2D /* FTSQueryBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FTSQueryBuilder.swift; sourceTree = "<group>"; };
+		F4F1364D2A32822366EDEDA0 /* Phase2LayoutContinuityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Phase2LayoutContinuityTests.swift; sourceTree = "<group>"; };
+		FCF10790E7FA9AD78BA5AAF8 /* Phase1BrowserIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Phase1BrowserIntegrationTests.swift; sourceTree = "<group>"; };
+		FD188FB77F60B7E304C67504 /* DesignTokensAndLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignTokensAndLayoutTests.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		665A85E6488B674278A28816 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B187147892CFF034707A5495 /* GRDB in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		1155EC821A222F2B025699D5 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A30FB4998EDDB830F588DE63 /* SequoiaBrowser.app */,
+				E82114C4452BB7D090F7C964 /* SequoiaBrowserTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		12124324EFF07D53DCE3A1AE /* Integration */ = {
+			isa = PBXGroup;
+			children = (
+				FCF10790E7FA9AD78BA5AAF8 /* Phase1BrowserIntegrationTests.swift */,
+				F4F1364D2A32822366EDEDA0 /* Phase2LayoutContinuityTests.swift */,
+				3AC2E17EEC485399132FDC3D /* Phase3PersistenceAndPrivacyTests.swift */,
+			);
+			path = Integration;
+			sourceTree = "<group>";
+		};
+		2B5C001D2B9857D884838E14 /* Privacy */ = {
+			isa = PBXGroup;
+			children = (
+				BDBC0306153F8B92F12B68DD /* PrivacyBoundary.swift */,
+			);
+			path = Privacy;
+			sourceTree = "<group>";
+		};
+		2C3B5375A0471EE8B82A6D1D /* Storage */ = {
+			isa = PBXGroup;
+			children = (
+				006CB55F2CEB825332E2DE09 /* BrowserDatabaseTests.swift */,
+			);
+			path = Storage;
+			sourceTree = "<group>";
+		};
+		2CD430ECC063F6CAA136EFFA /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				2F8898CF7AE1FAC73D30B044 /* App */,
+				D1C85A90CEB3DAD8088AA27D /* Chrome */,
+				3A9B6E7C64A88096F1ED550E /* Core */,
+				70ABDC11FC266649E02EB2F0 /* DesignSystem */,
+				2B5C001D2B9857D884838E14 /* Privacy */,
+				60B443D25F1F0F63F6DA775D /* Storage */,
+				D14C41DAF41D687A61AAFE5B /* Views */,
+				B445BB0A7BBFA44B514216CC /* WebKit */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		2F8898CF7AE1FAC73D30B044 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				CB4A05F34C1FAD35A6A07FDB /* SequoiaBrowserApp.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		30D2B8E13158929AA5568175 /* WebKit */ = {
+			isa = PBXGroup;
+			children = (
+				0331716B7235553447FD4445 /* Phase3WebKitFeaturesTests.swift */,
+				322A96E5DD4E5A83082DEF91 /* WebViewRegistryTests.swift */,
+			);
+			path = WebKit;
+			sourceTree = "<group>";
+		};
+		3356768FFC3B534A92B8A307 /* Smoke */ = {
+			isa = PBXGroup;
+			children = (
+				304624AC07FBE7B3754F5262 /* SequoiaBrowserSmokeTests.swift */,
+			);
+			path = Smoke;
+			sourceTree = "<group>";
+		};
+		3A9B6E7C64A88096F1ED550E /* Core */ = {
+			isa = PBXGroup;
+			children = (
+				AF3140F5C9533555E0700658 /* CommandSearchEngine.swift */,
+				77CC7BFF1FB5316ABC1C5234 /* Contracts.swift */,
+				CF6D90182089E5FD4EE37724 /* Models.swift */,
+				4EA123DE1CB7253A0EAC6269 /* TabStore.swift */,
+				A0E990129B3CD9B063610D9F /* URLResolver.swift */,
+			);
+			path = Core;
+			sourceTree = "<group>";
+		};
+		60B443D25F1F0F63F6DA775D /* Storage */ = {
+			isa = PBXGroup;
+			children = (
+				84DF138A21B873DD3966967B /* BrowserDatabase.swift */,
+				F0771C92D536B2FA85A8DD2D /* FTSQueryBuilder.swift */,
+				8F9F39569A72CE39BBA78A75 /* PreferencesStore.swift */,
+			);
+			path = Storage;
+			sourceTree = "<group>";
+		};
+		6239A5FEB23BA1BBA98B1806 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				3546B10D91CD2FC4D47FB268 /* AppIcon.icns */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		70ABDC11FC266649E02EB2F0 /* DesignSystem */ = {
+			isa = PBXGroup;
+			children = (
+				5831DF1DC64E1051BFEC8E3E /* BrandLogoView.swift */,
+				E5F280B7A7EB4E97532E51C4 /* SequoiaDesignTokens.swift */,
+				A0DD0DDCBAB84DCC6A9C86BD /* VibrancyBackdropView.swift */,
+			);
+			path = DesignSystem;
+			sourceTree = "<group>";
+		};
+		79EBBCC864BA54F2CB330B73 /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				9DB79AAD5BE50BC5E458C6DE /* Core */,
+				A0925DEAAA96B744C83A1CD0 /* Fixtures */,
+				12124324EFF07D53DCE3A1AE /* Integration */,
+				3356768FFC3B534A92B8A307 /* Smoke */,
+				2C3B5375A0471EE8B82A6D1D /* Storage */,
+				D75FAEF8259217ADFFEE768E /* UI */,
+				30D2B8E13158929AA5568175 /* WebKit */,
+			);
+			path = Tests;
+			sourceTree = "<group>";
+		};
+		9DB79AAD5BE50BC5E458C6DE /* Core */ = {
+			isa = PBXGroup;
+			children = (
+				81C6B2E797E2A365F104DF58 /* CommandSearchEngineTests.swift */,
+				D590310FC77037885F9F295F /* TabStoreTests.swift */,
+				1C15C8B4EAE24C85F0A9AD51 /* URLResolverTests.swift */,
+			);
+			path = Core;
+			sourceTree = "<group>";
+		};
+		A0925DEAAA96B744C83A1CD0 /* Fixtures */ = {
+			isa = PBXGroup;
+			children = (
+				AE472AAE113D5B02865DE63B /* FixtureEnvironment.swift */,
+				60CB389922806420E691C5D5 /* LoopbackFixtureServer.swift */,
+			);
+			path = Fixtures;
+			sourceTree = "<group>";
+		};
+		A68B959923F56696291E588A = {
+			isa = PBXGroup;
+			children = (
+				6239A5FEB23BA1BBA98B1806 /* Resources */,
+				2CD430ECC063F6CAA136EFFA /* Sources */,
+				79EBBCC864BA54F2CB330B73 /* Tests */,
+				1155EC821A222F2B025699D5 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		B445BB0A7BBFA44B514216CC /* WebKit */ = {
+			isa = PBXGroup;
+			children = (
+				8D51BFC7C8575E3DB5A7399C /* BrowserEngine.swift */,
+				998F14A120DA0C4B78B938A4 /* DownloadManager.swift */,
+				EC7CC0436073C936ADAF54BA /* WebViewHostView.swift */,
+				698DFFFFB174096AC64348B1 /* WebViewRegistry.swift */,
+			);
+			path = WebKit;
+			sourceTree = "<group>";
+		};
+		D14C41DAF41D687A61AAFE5B /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				B19D143BA2647885D5867AEC /* BookmarksPopoverView.swift */,
+				D40C8A9CA532D687FE1C6210 /* BrowserSettingsSheetView.swift */,
+				9A441788712ACA2A74797C47 /* CommandPaletteView.swift */,
+				726917985D33EB379A04506D /* DownloadsPopoverView.swift */,
+				2DE02B399159D98CEC5FEB39 /* FindBarView.swift */,
+				AA0B3663881533E894EB12DC /* StartPageView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		D1C85A90CEB3DAD8088AA27D /* Chrome */ = {
+			isa = PBXGroup;
+			children = (
+				AFD5AB77FEB1EA647D6F7EDE /* AddressBarView.swift */,
+				68CFF27A27FE0F94C9EC08E7 /* BrowserShellView.swift */,
+				01D5415A384E404AD14075AC /* ClassicTopChromeView.swift */,
+				899C10FE4D0A95CD24700629 /* CompactTopChromeView.swift */,
+				B8433209F430D22866F2C3A5 /* VerticalSidebarChromeView.swift */,
+			);
+			path = Chrome;
+			sourceTree = "<group>";
+		};
+		D75FAEF8259217ADFFEE768E /* UI */ = {
+			isa = PBXGroup;
+			children = (
+				FD188FB77F60B7E304C67504 /* DesignTokensAndLayoutTests.swift */,
+				D1B9031BABF266ACDA2F1FFC /* Phase3ControlsUITests.swift */,
+			);
+			path = UI;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		111E974A5FCE269472BA6E7E /* SequoiaBrowserTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BCC58F844A7C8349435393F5 /* Build configuration list for PBXNativeTarget "SequoiaBrowserTests" */;
+			buildPhases = (
+				ECA3648448FE11B0CCF313D1 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				17261C802E8294F2A6F3159B /* PBXTargetDependency */,
+			);
+			name = SequoiaBrowserTests;
+			packageProductDependencies = (
+			);
+			productName = SequoiaBrowserTests;
+			productReference = E82114C4452BB7D090F7C964 /* SequoiaBrowserTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		9F2BC2120EDDEF5DA270569B /* SequoiaBrowser */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 950B5A733A70DB8073A4C2CE /* Build configuration list for PBXNativeTarget "SequoiaBrowser" */;
+			buildPhases = (
+				178E7A980FC130BADCBAC60E /* Sources */,
+				A47460F84B4D04A66547191E /* Resources */,
+				665A85E6488B674278A28816 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = SequoiaBrowser;
+			packageProductDependencies = (
+				6F5409FE0AF9B39E50273480 /* GRDB */,
+			);
+			productName = SequoiaBrowser;
+			productReference = A30FB4998EDDB830F588DE63 /* SequoiaBrowser.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		42AE2EF107094AAC2097348E /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					111E974A5FCE269472BA6E7E = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Manual;
+					};
+					9F2BC2120EDDEF5DA270569B = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Manual;
+					};
+				};
+			};
+			buildConfigurationList = 1E2268EF5038F461F134E3A9 /* Build configuration list for PBXProject "SequoiaBrowser" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = A68B959923F56696291E588A;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				3B929A780D12CBEDD6E6F20D /* XCRemoteSwiftPackageReference "GRDB.swift" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 1155EC821A222F2B025699D5 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				9F2BC2120EDDEF5DA270569B /* SequoiaBrowser */,
+				111E974A5FCE269472BA6E7E /* SequoiaBrowserTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A47460F84B4D04A66547191E /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				2FF7C645507ADCEA0018558E /* AppIcon.icns in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		178E7A980FC130BADCBAC60E /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				EB5210C93BAB5DBA68C40027 /* AddressBarView.swift in Sources */,
+				1B0465E5F9AF544C05D4064C /* BookmarksPopoverView.swift in Sources */,
+				E69E9B927391EF51EC251F66 /* BrandLogoView.swift in Sources */,
+				82DFB9A5BDDCF22EDF4742E7 /* BrowserDatabase.swift in Sources */,
+				B3D1168BB57C4D208F5C1775 /* BrowserEngine.swift in Sources */,
+				15F73D5A94B911FFFF3F6ACB /* BrowserSettingsSheetView.swift in Sources */,
+				268B30876CF4BA56AF08EAA3 /* BrowserShellView.swift in Sources */,
+				36DA42E8B8DE78666EB56224 /* ClassicTopChromeView.swift in Sources */,
+				0898B984953ACB01725CFFE0 /* CommandPaletteView.swift in Sources */,
+				74CAA945996066E78FAAC744 /* CommandSearchEngine.swift in Sources */,
+				BF1B292C142CACC71FB8CEA4 /* CompactTopChromeView.swift in Sources */,
+				80E73795938BB9836842EB70 /* Contracts.swift in Sources */,
+				44B1084BFF13C8B916A11A76 /* DownloadManager.swift in Sources */,
+				96E1992821B4A67DB0EF352A /* DownloadsPopoverView.swift in Sources */,
+				B813EE07F0D87C1FF7A22256 /* FTSQueryBuilder.swift in Sources */,
+				A6C3A1CEBACA380B28D81CE1 /* FindBarView.swift in Sources */,
+				BB026B9997838F89DE1AAA70 /* Models.swift in Sources */,
+				01D5EF9AC8EE89AEED9F15BD /* PreferencesStore.swift in Sources */,
+				B157C10F71794F7AD6223D02 /* PrivacyBoundary.swift in Sources */,
+				441634C75ACCD85CDADF3006 /* SequoiaBrowserApp.swift in Sources */,
+				61DD5A4661726368ADC2D83D /* SequoiaDesignTokens.swift in Sources */,
+				8E14AB908BF4F2C64CAC28CE /* StartPageView.swift in Sources */,
+				28BCB866C1E359FA9555CF3B /* TabStore.swift in Sources */,
+				FBF26E3288CD21E04B010B7E /* URLResolver.swift in Sources */,
+				16E64A313D342788C1249312 /* VerticalSidebarChromeView.swift in Sources */,
+				8B9DE0B65D7C03D28D35DE16 /* VibrancyBackdropView.swift in Sources */,
+				858864AD424DCD7CA87A4FD8 /* WebViewHostView.swift in Sources */,
+				564D004FC4E4ADD8F8750438 /* WebViewRegistry.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		ECA3648448FE11B0CCF313D1 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				425C9397A585450BEF8191E6 /* BrowserDatabaseTests.swift in Sources */,
+				AF1A891BE5F82194CF7476AC /* CommandSearchEngineTests.swift in Sources */,
+				2204A2046F8876056616C8F5 /* DesignTokensAndLayoutTests.swift in Sources */,
+				2BED8D2B5173DE7C86EC2D6C /* FixtureEnvironment.swift in Sources */,
+				419DF2FC064E3E26C0013234 /* LoopbackFixtureServer.swift in Sources */,
+				8C87B52E73F87C1D64CB4A07 /* Phase1BrowserIntegrationTests.swift in Sources */,
+				2F0CB08DDBC801804674A4F8 /* Phase2LayoutContinuityTests.swift in Sources */,
+				D250624FF46398A96A3BD87A /* Phase3ControlsUITests.swift in Sources */,
+				B71E0EFE1C4A128E7E2ED066 /* Phase3PersistenceAndPrivacyTests.swift in Sources */,
+				6B9AF5E18B96A743E2B72668 /* Phase3WebKitFeaturesTests.swift in Sources */,
+				68884378F5DA73086ED223C8 /* SequoiaBrowserSmokeTests.swift in Sources */,
+				45C9AD5E31FCA11A4FD70AA3 /* TabStoreTests.swift in Sources */,
+				0EAB20BFF32F1E22DC7CF2AB /* URLResolverTests.swift in Sources */,
+				1818437039ADCD45F0278FCA /* WebViewRegistryTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		17261C802E8294F2A6F3159B /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 9F2BC2120EDDEF5DA270569B /* SequoiaBrowser */;
+			targetProxy = B09E1F082FEDF00FC6373AF3 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		05F7CF70D985243E91C06EC5 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = local.sequoia.browser.tests;
+				SDKROOT = macosx;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/SequoiaBrowser.app/Contents/MacOS/SequoiaBrowser";
+			};
+			name = Debug;
+		};
+		43DBE7DFCB2144DA0DAED8CB /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		4A7DBDD73E452B0C059E20B9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Config/SequoiaBrowser.entitlements;
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = Config/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = local.sequoia.browser;
+				PRODUCT_NAME = SequoiaBrowser;
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		B001059BE48298BFD4008A0A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = "";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		F79CAF2ABACE54102BB884D7 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Config/SequoiaBrowser.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = Config/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = local.sequoia.browser;
+				PRODUCT_NAME = SequoiaBrowser;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		F88D7383B90AB6703B562993 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = local.sequoia.browser.tests;
+				SDKROOT = macosx;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/SequoiaBrowser.app/Contents/MacOS/SequoiaBrowser";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		1E2268EF5038F461F134E3A9 /* Build configuration list for PBXProject "SequoiaBrowser" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				43DBE7DFCB2144DA0DAED8CB /* Debug */,
+				B001059BE48298BFD4008A0A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		950B5A733A70DB8073A4C2CE /* Build configuration list for PBXNativeTarget "SequoiaBrowser" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F79CAF2ABACE54102BB884D7 /* Debug */,
+				4A7DBDD73E452B0C059E20B9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		BCC58F844A7C8349435393F5 /* Build configuration list for PBXNativeTarget "SequoiaBrowserTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				05F7CF70D985243E91C06EC5 /* Debug */,
+				F88D7383B90AB6703B562993 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		3B929A780D12CBEDD6E6F20D /* XCRemoteSwiftPackageReference "GRDB.swift" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/groue/GRDB.swift.git";
+			requirement = {
+				kind = exactVersion;
+				version = 7.12.1;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		6F5409FE0AF9B39E50273480 /* GRDB */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 3B929A780D12CBEDD6E6F20D /* XCRemoteSwiftPackageReference "GRDB.swift" */;
+			productName = GRDB;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 42AE2EF107094AAC2097348E /* Project object */;
+}

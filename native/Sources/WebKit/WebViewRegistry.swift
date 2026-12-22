@@ -1,0 +1,175 @@
+import AppKit
+import Foundation
+import QuartzCore
+import WebKit
+
+/// Main-actor registry mapping each immutable tab UUID to one live `WKWebView` and its
+/// owning `BrowsingIdentity`, plus isolated `WKWebsiteDataStore` instances per Space UUID
+/// and per private session UUID.
+///
+/// Invariants (Contract A & `PRIVACY.md`):
+/// - Each persistent `.space(UUID)` uses `WKWebsiteDataStore(forIdentifier: uuid)`.
+/// - Each `.privateSession(UUID)` uses a single `WKWebsiteDataStore.nonPersistent()`
+///   shared only within that private session and torn down in `destroyPrivateSession(_:)`.
+/// - `WKWebViewConfiguration` is constructed with the identity's data store BEFORE first navigation.
+/// - Popup windows created via `createWebViewWith configuration:` strictly preserve WebKit's
+///   supplied `inheritedConfiguration` and opener identity.
+/// - A live `WKWebView` is NEVER moved between browsing identities.
+/// - Automatic tab hibernation remains disabled in Phases 1–3.
+@MainActor
+public final class WebViewRegistry: WebViewRegistryManaging {
+    private struct Entry {
+        let webView: WKWebView
+        let identity: BrowsingIdentity
+        var loadCount: Int
+    }
+
+    private var entries: [UUID: Entry] = [:]
+    private var persistentStores: [UUID: WKWebsiteDataStore] = [:]
+    private var privateStores: [UUID: WKWebsiteDataStore] = [:]
+    private var cleanupHandlers: [UUID: @MainActor () -> Void] = [:]
+
+    public init() {}
+
+    public var liveWebViewCount: Int {
+        entries.count
+    }
+
+    public func dataStore(for identity: BrowsingIdentity) -> WKWebsiteDataStore {
+        switch identity {
+        case .space(let spaceID):
+            if let existing = persistentStores[spaceID] {
+                return existing
+            }
+            let store = WKWebsiteDataStore(forIdentifier: spaceID)
+            persistentStores[spaceID] = store
+            return store
+
+        case .privateSession(let sessionID):
+            if let existing = privateStores[sessionID] {
+                return existing
+            }
+            let store = WKWebsiteDataStore.nonPersistent()
+            privateStores[sessionID] = store
+            return store
+        }
+    }
+
+    public func existingWebView(for tabID: UUID) -> WKWebView? {
+        entries[tabID]?.webView
+    }
+
+    public func identity(for tabID: UUID) -> BrowsingIdentity? {
+        entries[tabID]?.identity
+    }
+
+    public func tabID(for webView: WKWebView) -> UUID? {
+        entries.first(where: { $0.value.webView === webView })?.key
+    }
+
+    /// Registers a per-tab teardown closure (KVO observers, message handlers, pending dialog
+    /// cancellations) invoked deterministically inside `removeWebView(for:)`.
+    public func registerCleanupHandler(for tabID: UUID, handler: @escaping @MainActor () -> Void) {
+        cleanupHandlers[tabID] = handler
+    }
+
+    public func webView(
+        for tab: BrowserTab,
+        inheritedConfiguration: WKWebViewConfiguration? = nil
+    ) -> WKWebView {
+        if let existing = entries[tab.id] {
+            precondition(
+                existing.identity == tab.identity,
+                "A live WKWebView must never move between browsing identities."
+            )
+            return existing.webView
+        }
+
+        let configuration: WKWebViewConfiguration
+        if let inheritedConfiguration {
+            // Strictly preserve WebKit's popup configuration (opener process & data store).
+            configuration = inheritedConfiguration
+        } else {
+            let fresh = WKWebViewConfiguration()
+            fresh.websiteDataStore = dataStore(for: tab.identity)
+            fresh.preferences.javaScriptCanOpenWindowsAutomatically = false
+            fresh.defaultWebpagePreferences.allowsContentJavaScript = true
+            configuration = fresh
+        }
+
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.allowsBackForwardNavigationGestures = true
+        webView.allowsMagnification = true
+        webView.pageZoom = tab.pageZoom
+
+        entries[tab.id] = Entry(
+            webView: webView,
+            identity: tab.identity,
+            loadCount: 0
+        )
+        return webView
+    }
+
+    public func removeWebView(for tabID: UUID) {
+        if let cleanup = cleanupHandlers.removeValue(forKey: tabID) {
+            cleanup()
+        }
+
+        guard let entry = entries.removeValue(forKey: tabID) else {
+            return
+        }
+
+        let webView = entry.webView
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.configuration.userContentController.removeAllScriptMessageHandlers()
+        webView.configuration.userContentController.removeAllUserScripts()
+
+        if let window = webView.window,
+           let responder = window.firstResponder as? NSView,
+           responder === webView || responder.isDescendant(of: webView)
+        {
+            window.makeFirstResponder(nil)
+        }
+
+        if let container = webView.superview as? WebViewContainerView {
+            container.detachIfCurrentlyHosting(webView)
+        } else {
+            webView.removeFromSuperview()
+        }
+        CATransaction.flush()
+    }
+
+    public func destroyPrivateSession(_ sessionID: UUID) async {
+        let matchingTabIDs = entries.compactMap { tabID, entry in
+            entry.identity == .privateSession(sessionID) ? tabID : nil
+        }
+        for tabID in matchingTabIDs {
+            removeWebView(for: tabID)
+        }
+
+        if let store = privateStores.removeValue(forKey: sessionID) {
+            await store.removeData(
+                ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                modifiedSince: .distantPast
+            )
+        }
+    }
+
+    public func clearWebsiteData(for identity: BrowsingIdentity) async {
+        let store = dataStore(for: identity)
+        await store.removeData(
+            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+            modifiedSince: .distantPast
+        )
+    }
+
+    public func loadCount(for tabID: UUID) -> Int {
+        entries[tabID]?.loadCount ?? 0
+    }
+
+    public func recordCommittedLoad(for tabID: UUID) {
+        entries[tabID]?.loadCount += 1
+    }
+}

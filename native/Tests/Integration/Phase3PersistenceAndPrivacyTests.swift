@@ -1,0 +1,958 @@
+import AppKit
+import Foundation
+import os
+import QuartzCore
+import WebKit
+import XCTest
+@testable import SequoiaBrowser
+
+private final class Phase3WeakRef<Object: AnyObject> {
+    weak var value: Object?
+    init(_ value: Object?) {
+        self.value = value
+    }
+}
+
+private struct RecordedDownloadChoice: Sendable, Equatable {
+    let suggestedFilename: String
+    let isPrivate: Bool
+    let returnedURL: URL?
+}
+
+private final class TestDownloadDestinationChooser: DownloadDestinationChoosing, Sendable {
+    private let directory: URL
+    private let state: OSAllocatedUnfairLock<State>
+
+    private struct State: Sendable {
+        var choices: [RecordedDownloadChoice] = []
+        var shouldCancelNext: Bool = false
+    }
+
+    init(directory: URL) {
+        self.directory = directory
+        self.state = OSAllocatedUnfairLock(initialState: State())
+    }
+
+    var recordedChoices: [RecordedDownloadChoice] {
+        state.withLock { $0.choices }
+    }
+
+    @MainActor
+    func chooseDestination(suggestedFilename: String, isPrivate: Bool) async -> URL? {
+        let shouldCancel = state.withLock { s -> Bool in
+            let flag = s.shouldCancelNext
+            s.shouldCancelNext = false
+            return flag
+        }
+        let target: URL? = shouldCancel ? nil : directory.appendingPathComponent(suggestedFilename)
+        state.withLock { s in
+            s.choices.append(
+                RecordedDownloadChoice(
+                    suggestedFilename: suggestedFilename,
+                    isPrivate: isPrivate,
+                    returnedURL: target
+                )
+            )
+        }
+        return target
+    }
+}
+
+@MainActor
+final class Phase3PersistenceAndPrivacyTests: XCTestCase {
+    private var fixtures: FixtureEnvironment!
+    private var testWindow: NSWindow?
+    private var containerView: WebViewContainerView?
+    private var activeEngines: [BrowserEngine] = []
+    private var disposableSpaceIDs: [UUID] = []
+    private var temporaryDirectories: [URL] = []
+    private var isolatedPrefStores: [PreferencesStore] = []
+
+    override func setUp() async throws {
+        try await super.setUp()
+        fixtures = try await FixtureEnvironment.resolve()
+        try await fixtures.resetAll()
+        activeEngines = []
+        disposableSpaceIDs = []
+        temporaryDirectories = []
+        isolatedPrefStores = []
+
+        let container = WebViewContainerView(frame: NSRect(x: 0, y: 0, width: 1024, height: 768))
+        let window = NSWindow(
+            contentRect: NSRect(x: -2400, y: -2400, width: 1024, height: 768),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = container
+        window.orderBack(nil)
+
+        self.containerView = container
+        self.testWindow = window
+    }
+
+    override func tearDown() async throws {
+        containerView?.detachIfCurrentlyHosting()
+
+        for engine in activeEngines {
+            let openIDs = engine.tabs.map(\.id)
+            for tabID in openIDs {
+                engine.registry.removeWebView(for: tabID)
+            }
+            for spaceID in disposableSpaceIDs {
+                await engine.clearWebsiteData(for: .space(spaceID))
+            }
+        }
+        activeEngines.removeAll()
+
+        testWindow?.contentView = nil
+        testWindow?.close()
+        testWindow = nil
+        containerView = nil
+
+        await drainMainRunLoop(milliseconds: 60)
+        for spaceID in disposableSpaceIDs {
+            try? await WKWebsiteDataStore.remove(forIdentifier: spaceID)
+        }
+        disposableSpaceIDs.removeAll()
+
+        for prefs in isolatedPrefStores {
+            prefs.removeIsolatedSuite()
+        }
+        isolatedPrefStores.removeAll()
+
+        for dir in temporaryDirectories {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        temporaryDirectories.removeAll()
+
+        fixtures?.tearDown()
+        fixtures = nil
+        try await super.tearDown()
+    }
+
+    // MARK: - Test 1: Private Browsing Canary Zero-Leak & Bidirectional Isolation
+
+    func testPrivateBrowsingCanaryLeavesZeroPersistentTracesAndIsolatesBothDirections() async throws {
+        let canaryToken = "CANARY-\(UUID().uuidString)"
+        let privateStorageToken = "private-only-token-\(UUID().uuidString.prefix(8))"
+        let normalStorageToken = "normal-token-\(UUID().uuidString.prefix(8))"
+
+        let tempRoot = try makeTempDirectory(prefix: "p3-canary")
+        let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
+        let downloadsDir = tempRoot.appendingPathComponent("downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
+
+        let db = try BrowserDatabase(databaseURL: dbURL)
+        let suiteName = "local.sequoia.browser.tests.p3.\(UUID().uuidString)"
+        let prefs = PreferencesStore(suiteName: suiteName)
+        isolatedPrefStores.append(prefs)
+        prefs.saveSettings(.default)
+
+        let chooser = TestDownloadDestinationChooser(directory: downloadsDir)
+        let normalSpaceID = UUID()
+        let engine = makeDisposableEngine(
+            spaceIDs: [normalSpaceID],
+            storage: db,
+            destinationChooser: chooser
+        )
+        engine.onSettingsChanged = { updated in
+            prefs.saveSettings(updated)
+        }
+        await engine.persistSessionNow()
+
+        // 1. Seed normal browsing state on /storage (cookies, localStorage, IndexedDB, history, bookmark).
+        let storageURL = fixtures.originA.url(for: "/storage")
+        let normalTabID = engine.activeTabID
+        engine.navigate(input: storageURL.absoluteString)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/storage")
+        let normalWebView = try XCTUnwrap(engine.activeWebView)
+
+        let normalWrite = try await callStorageFunction("writeAll", argument: normalStorageToken, in: normalWebView)
+        XCTAssertEqual(normalWrite["cookie"] as? String, normalStorageToken)
+        XCTAssertEqual(normalWrite["localStorage"] as? String, normalStorageToken)
+        XCTAssertEqual(normalWrite["indexedDB"] as? String, normalStorageToken)
+
+        engine.toggleBookmarkForCurrentTab()
+        try await waitUntilAsync(timeout: 5.0, description: "normal history & bookmark persisted") {
+            let history = try await db.listRecentHistory(spaceID: normalSpaceID, limit: 20)
+            let bookmarks = try await db.listBookmarks(spaceID: normalSpaceID)
+            return !history.isEmpty && !bookmarks.isEmpty
+        }
+
+        // 2. Open a Private Tab and visit /private-canary/<token>.
+        let privateTab = engine.openNewPrivateTab()
+        let canaryURL = fixtures.originA.url(for: "/private-canary/\(canaryToken)")
+        engine.navigate(input: canaryURL.absoluteString)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/private-canary/\(canaryToken)")
+        let privateWebView = try XCTUnwrap(engine.activeWebView)
+
+        let canaryTitle = engine.activeTab.title
+        let canaryCookie = try await evaluateString("document.cookie", in: privateWebView)
+        let canaryLS = try await evaluateString("window.localStorage.getItem('sequoia_canary') || ''", in: privateWebView)
+        XCTAssertTrue(canaryTitle.contains(canaryToken), "Canary page title should contain token")
+        XCTAssertTrue(canaryCookie.contains(canaryToken), "Canary cookie should be set inside private tab")
+        XCTAssertEqual(canaryLS, canaryToken, "Canary localStorage should be set inside private tab")
+
+        // 3. Command search inside private tab: sees active private tab, excludes normal persistent data.
+        let privateCanarySearch = await engine.searchCommandsAsync(query: canaryToken, openInNewTab: false)
+        XCTAssertTrue(
+            privateCanarySearch.contains(where: { $0.kind == .openTab && $0.tabID == privateTab.id }),
+            "Private search should still see the active private tab"
+        )
+        XCTAssertFalse(
+            privateCanarySearch.contains(where: { $0.kind == .history || $0.kind == .bookmark || $0.kind == .favorite }),
+            "Private search must never return persistent history, bookmarks, or favorites"
+        )
+
+        let normalLeakSearch = await engine.searchCommandsAsync(query: "Storage", openInNewTab: false)
+        XCTAssertFalse(
+            normalLeakSearch.contains(where: { $0.kind == .history || $0.kind == .bookmark || $0.kind == .favorite }),
+            "Private search must not suggest normal Space history or bookmarks"
+        )
+
+        // 4. Bookmarking & pinning inside private tab must be strict no-ops.
+        engine.toggleBookmarkForCurrentTab()
+        engine.togglePin()
+        XCTAssertFalse(engine.isCurrentTabBookmarked)
+        XCTAssertFalse(engine.activeTab.isPinned)
+        XCTAssertTrue(engine.globalPins.isEmpty)
+
+        // 5. Visit /storage inside the same private tab -> normal -> private isolation & write private token.
+        engine.navigate(input: storageURL.absoluteString)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/storage")
+        let privateInitialRead = try await callStorageFunction("readAll", argument: nil, in: privateWebView)
+        XCTAssertNil(privateInitialRead["cookie"] as? String, "Normal cookies must not leak into private session")
+        XCTAssertNil(privateInitialRead["localStorage"] as? String, "Normal localStorage must not leak into private session")
+        XCTAssertNil(privateInitialRead["indexedDB"] as? String, "Normal IndexedDB must not leak into private session")
+
+        let privateWrite = try await callStorageFunction("writeAll", argument: privateStorageToken, in: privateWebView)
+        XCTAssertEqual(privateWrite["cookie"] as? String, privateStorageToken)
+        XCTAssertEqual(privateWrite["localStorage"] as? String, privateStorageToken)
+        XCTAssertEqual(privateWrite["indexedDB"] as? String, privateStorageToken)
+
+        // 6. Trigger a download in the private tab -> file saved to disk, ZERO SQLite rows.
+        engine.navigate(input: fixtures.originA.url(for: "/download/sample.txt").absoluteString)
+        try await waitUntil(timeout: 10.0, description: "private download completes") {
+            engine.downloadManager.downloads.contains(where: { $0.isPrivate && $0.state == .completed })
+        }
+        let privateDownload = try XCTUnwrap(
+            engine.downloadManager.downloads.first(where: { $0.isPrivate && $0.state == .completed })
+        )
+        let savedPrivateFileURL = try XCTUnwrap(privateDownload.destinationURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: savedPrivateFileURL.path))
+        XCTAssertNil(privateDownload.destinationBookmark, "Private download must never persist a security-scoped bookmark")
+        let dbDownloadsDuringPrivate = try await db.listDownloads(spaceID: normalSpaceID)
+        XCTAssertTrue(dbDownloadsDuringPrivate.isEmpty, "Private download must never write to SQLite downloads table")
+
+        // 7. Close the last private tab, allow async teardown, and persist session snapshot.
+        engine.closeTab(id: privateTab.id)
+        await drainMainRunLoop(milliseconds: 250)
+        await engine.persistSessionNow()
+        XCTAssertTrue(engine.downloadManager.downloads.filter(\.isPrivate).isEmpty)
+
+        // 8. Inspect SQLite logical queries for any canary or private token leakage.
+        let historyRows = try await db.listRecentHistory(spaceID: normalSpaceID, limit: 100)
+        let ftsHistoryMatches = try await db.searchHistory(spaceID: normalSpaceID, query: canaryToken, limit: 20)
+        let bookmarkRows = try await db.listBookmarks(spaceID: normalSpaceID)
+        let ftsBookmarkMatches = try await db.searchBookmarks(spaceID: normalSpaceID, query: canaryToken, limit: 20)
+        let downloadRows = try await db.listDownloads(spaceID: normalSpaceID)
+        let snapshot = try await db.loadSessionSnapshot()
+
+        XCTAssertFalse(historyRows.contains(where: { $0.url.contains(canaryToken) || $0.title.contains(canaryToken) }))
+        XCTAssertTrue(ftsHistoryMatches.isEmpty)
+        XCTAssertFalse(bookmarkRows.contains(where: { $0.url.contains(canaryToken) || $0.title.contains(canaryToken) }))
+        XCTAssertTrue(ftsBookmarkMatches.isEmpty)
+        XCTAssertTrue(downloadRows.isEmpty)
+        XCTAssertFalse(
+            (snapshot?.savedTabs ?? []).contains(where: {
+                ($0.url ?? "").contains(canaryToken) || $0.title.contains(canaryToken)
+            })
+        )
+
+        // 9. Scan raw bytes of sequoia.sqlite, sequoia.sqlite-wal, sequoia.sqlite-shm.
+        let sqliteFiles = [
+            dbURL,
+            URL(fileURLWithPath: dbURL.path + "-wal"),
+            URL(fileURLWithPath: dbURL.path + "-shm"),
+        ]
+        for fileURL in sqliteFiles where FileManager.default.fileExists(atPath: fileURL.path) {
+            let rawData = try Data(contentsOf: fileURL)
+            XCTAssertNil(
+                rawData.range(of: Data(canaryToken.utf8)),
+                "Canary token leaked into raw bytes of \(fileURL.lastPathComponent)"
+            )
+            XCTAssertNil(
+                rawData.range(of: Data(privateStorageToken.utf8)),
+                "Private storage token leaked into raw bytes of \(fileURL.lastPathComponent)"
+            )
+        }
+
+        // 10. Scan PreferencesStore isolated UserDefaults suite dictionary.
+        let defaultsDomain = UserDefaults(suiteName: suiteName)?.persistentDomain(forName: suiteName) ?? [:]
+        let defaultsDescription = String(describing: defaultsDomain)
+        XCTAssertFalse(defaultsDescription.contains(canaryToken), "Canary token leaked into UserDefaults")
+        XCTAssertFalse(defaultsDescription.contains(privateStorageToken), "Private token leaked into UserDefaults")
+
+        // 11. Private -> normal isolation: normal tab on /storage still has only normalStorageToken.
+        engine.selectTab(id: normalTabID)
+        attachActiveWebView(from: engine)
+        engine.reload()
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/storage")
+        let normalReloaded = try await callStorageFunction("readAll", argument: nil, in: normalWebView)
+        XCTAssertEqual(normalReloaded["cookie"] as? String, normalStorageToken)
+        XCTAssertEqual(normalReloaded["localStorage"] as? String, normalStorageToken)
+        XCTAssertEqual(normalReloaded["indexedDB"] as? String, normalStorageToken)
+
+        // 12. Fresh private session starts completely empty (zero carryover from closed private session).
+        _ = engine.openNewPrivateTab()
+        engine.navigate(input: storageURL.absoluteString)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/storage")
+        let freshPrivateWebView = try XCTUnwrap(engine.activeWebView)
+        let freshPrivateRead = try await callStorageFunction("readAll", argument: nil, in: freshPrivateWebView)
+        XCTAssertNil(freshPrivateRead["cookie"] as? String, "Fresh private session must have no prior cookies")
+        XCTAssertNil(freshPrivateRead["localStorage"] as? String, "Fresh private session must have no prior localStorage")
+        XCTAssertNil(freshPrivateRead["indexedDB"] as? String, "Fresh private session must have no prior IndexedDB")
+    }
+
+    // MARK: - Test 2: Session Quit/Relaunch, Lazy Loading & No POST Replay
+
+    func testSessionQuitRelaunchLazyLoadingAndNoPostReplay() async throws {
+        let tempRoot = try makeTempDirectory(prefix: "p3-session")
+        let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
+
+        let engID = UUID()
+        let designID = UUID()
+        let spaces = [
+            BrowserSpace(id: engID, name: "Engineering", dotColorHexDark: "#60A5FA", dotColorHexLight: "#2563EB", sortOrder: 0),
+            BrowserSpace(id: designID, name: "Design", dotColorHexDark: "#A78BFA", dotColorHexLight: "#7C3AED", sortOrder: 1),
+        ]
+
+        let pageAURL = fixtures.originA.url(for: "/page-a")
+        let pageBURL = fixtures.originA.url(for: "/page-b")
+        let favoriteURL = fixtures.originB.url(for: "/")
+
+        var pinnedTabID: UUID!
+        var selectedPageBTabID: UUID!
+        var startPageTabID: UUID!
+        var designFormTabID: UUID!
+
+        // Scope 1: Populate normal + private state and persist session before simulated quit.
+        do {
+            let db = try BrowserDatabase(databaseURL: dbURL)
+            let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: engID, storage: db)
+            await engine.persistSessionNow()
+
+            // Engineering Space: pin /page-a, select /page-b (bookmarked), set favorite slot 0, open Start Page tab.
+            pinnedTabID = engine.activeTabID
+            engine.navigate(input: pageAURL.absoluteString)
+            attachActiveWebView(from: engine)
+            try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/page-a")
+            engine.togglePin(tabID: pinnedTabID)
+            XCTAssertTrue(engine.tabStore.tab(withID: pinnedTabID)?.isPinned == true)
+
+            let tabB = engine.openNewTab(in: .space(engID), url: pageBURL, activate: true)
+            selectedPageBTabID = tabB.id
+            attachActiveWebView(from: engine)
+            try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/page-b")
+            engine.toggleBookmarkForCurrentTab()
+
+            engine.updateFavoriteSlot(
+                spaceID: engID,
+                slotIndex: 0,
+                title: "Origin B Home",
+                url: favoriteURL.absoluteString
+            )
+
+            let startTab = engine.openNewTab(in: .space(engID), url: nil, activate: false)
+            startPageTabID = startTab.id
+
+            // Wait for async bookmark & start favorite writes to commit to SQLite.
+            try await waitUntilAsync(timeout: 5.0, description: "bookmark and favorite persisted") {
+                let bms = try await db.listBookmarks(spaceID: engID)
+                let favs = try await db.listStartFavorites(spaceID: engID)
+                return bms.contains(where: { $0.url == pageBURL.absoluteString })
+                    && favs.contains(where: { $0.url == favoriteURL.absoluteString })
+            }
+
+            // Design Space: submit POST form so postSubmissions == 1.
+            engine.selectSpace(id: designID)
+            designFormTabID = engine.activeTabID
+            engine.navigate(input: fixtures.originA.url(for: "/form-post").absoluteString)
+            attachActiveWebView(from: engine)
+            try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/form-post")
+            let formWebView = try XCTUnwrap(engine.activeWebView)
+            _ = try await formWebView.evaluateJavaScript("document.getElementById('post-form').submit()")
+            try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/form-submit")
+
+            let statsAfterPost = try await fixtures.originA.fetchStats()
+            XCTAssertEqual(statsAfterPost.postSubmissions, 1)
+
+            // Switch back to Engineering (foreground tab /page-b), also open a Private tab.
+            engine.selectSpace(id: engID)
+            XCTAssertEqual(engine.activeTabID, selectedPageBTabID)
+            let privateTab = engine.openNewPrivateTab(url: pageAURL)
+            attachActiveWebView(from: engine)
+            try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/page-a")
+            XCTAssertTrue(privateTab.isPrivate)
+
+            await engine.persistSessionNow()
+
+            // Simulate app quit by tearing down all WebViews.
+            containerView?.detachIfCurrentlyHosting()
+            for tab in engine.tabs {
+                engine.registry.removeWebView(for: tab.id)
+            }
+        }
+
+        await drainMainRunLoop(milliseconds: 50)
+
+        // Scope 2: Relaunch with a fresh BrowserDatabase + BrowserEngine pointing to the same SQLite file.
+        let relaunchedDB = try BrowserDatabase(databaseURL: dbURL)
+        let relaunched = makeDisposableEngine(spaces: spaces, activeSpaceID: designID, storage: relaunchedDB)
+        await relaunched.restoreSession()
+
+        // Verify active Space, foreground selected tab, pinned order, Start Page, bookmarks, favorites, zero private tabs.
+        XCTAssertEqual(relaunched.activeSpaceID, engID)
+        XCTAssertEqual(relaunched.activeTabID, selectedPageBTabID)
+        XCTAssertEqual(relaunched.activeTab.url?.path, "/page-b")
+        XCTAssertTrue(relaunched.tabs.allSatisfy { !$0.isPrivate }, "Private tabs must NEVER be restored on relaunch")
+
+        let restoredEngTabs = relaunched.tabStore.tabs(inSpace: engID)
+        XCTAssertEqual(restoredEngTabs.count, 3)
+        XCTAssertEqual(restoredEngTabs.first?.id, pinnedTabID)
+        XCTAssertEqual(restoredEngTabs.first?.isPinned, true)
+        XCTAssertEqual(restoredEngTabs.first?.url?.path, "/page-a")
+        XCTAssertTrue(restoredEngTabs.contains(where: { $0.id == startPageTabID && $0.url == nil }))
+
+        XCTAssertTrue(
+            relaunched.bookmarksForActiveSpace.contains(where: { $0.url == pageBURL.absoluteString }),
+            "Bookmarks must be restored on relaunch"
+        )
+        XCTAssertEqual(relaunched.activeSpaceFavorites.first?.title, "Origin B Home")
+        XCTAssertEqual(relaunched.activeSpaceFavorites.first?.url, favoriteURL.absoluteString)
+
+        // Verify lazy loading: ONLY foreground active tab (/page-b) has a live WKWebView.
+        XCTAssertEqual(relaunched.registry.liveWebViewCount, 1)
+        XCTAssertNotNil(relaunched.registry.existingWebView(for: selectedPageBTabID))
+
+        let restoredPinnedTab = try XCTUnwrap(relaunched.tabStore.tab(withID: pinnedTabID))
+        let restoredDesignTab = try XCTUnwrap(relaunched.tabStore.tab(withID: designFormTabID))
+        XCTAssertTrue(restoredPinnedTab.isPendingLazyLoad)
+        XCTAssertNil(relaunched.registry.existingWebView(for: pinnedTabID))
+        XCTAssertTrue(restoredDesignTab.isPendingLazyLoad)
+        XCTAssertNil(relaunched.registry.existingWebView(for: designFormTabID))
+
+        // Wait for foreground /page-b tab to finish loading.
+        attachActiveWebView(from: relaunched)
+        try await waitForNavigation(on: relaunched, expectedPercentEncodedPath: "/page-b")
+
+        // Verify activating a background lazy tab loads it on demand.
+        relaunched.selectTab(id: pinnedTabID)
+        attachActiveWebView(from: relaunched)
+        try await waitForNavigation(on: relaunched, expectedPercentEncodedPath: "/page-a")
+        XCTAssertFalse(relaunched.activeTab.isPendingLazyLoad)
+        XCTAssertNotNil(relaunched.registry.existingWebView(for: pinnedTabID))
+
+        // Verify ZERO silent POST replay happened during relaunch.
+        let statsAfterRelaunch = try await fixtures.originA.fetchStats()
+        XCTAssertEqual(
+            statsAfterRelaunch.postSubmissions,
+            1,
+            "Session relaunch must never silently replay a previously submitted POST form"
+        )
+    }
+
+    // MARK: - Test 3: Live Download Sanitization, Collision-Free Naming, Cancel & Persistence
+
+    func testLiveDownloadSanitizationCollisionCancelAndPersistence() async throws {
+        let tempRoot = try makeTempDirectory(prefix: "p3-downloads")
+        let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
+        let downloadsDir = tempRoot.appendingPathComponent("downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
+
+        let db = try BrowserDatabase(databaseURL: dbURL)
+        let chooser = TestDownloadDestinationChooser(directory: downloadsDir)
+        let spaceID = UUID()
+        let engine = makeDisposableEngine(
+            spaceIDs: [spaceID],
+            storage: db,
+            destinationChooser: chooser
+        )
+        await engine.persistSessionNow()
+
+        // 1. First download: /download/unsafe-name (Content-Disposition: attachment; filename="../../evil.txt").
+        XCTAssertEqual(DownloadFilenameSanitizer.sanitize("../../evil.txt"), "evil.txt")
+
+        let unsafeDownloadURL = fixtures.originA.url(for: "/download/unsafe-name")
+        engine.navigate(input: unsafeDownloadURL.absoluteString)
+        attachActiveWebView(from: engine)
+
+        try await waitUntil(timeout: 10.0, description: "first unsafe-name download completes") {
+            engine.downloadManager.downloads.filter({ $0.state == .completed }).count == 1
+        }
+
+        let firstChoice = try XCTUnwrap(chooser.recordedChoices.first)
+        XCTAssertFalse(firstChoice.suggestedFilename.contains("/"), "Sanitized filename must never contain '/'")
+        XCTAssertFalse(firstChoice.suggestedFilename.contains("\\"), "Sanitized filename must never contain '\\\\'")
+        XCTAssertFalse(firstChoice.suggestedFilename.hasPrefix("."), "Sanitized filename must never be a dotfile")
+        XCTAssertTrue(firstChoice.suggestedFilename.hasSuffix("evil.txt"), "Expected sanitized filename ending in evil.txt, got \(firstChoice.suggestedFilename)")
+        XCTAssertFalse(firstChoice.isPrivate)
+
+        let firstRecord = try XCTUnwrap(engine.downloadManager.downloads.first(where: { $0.state == .completed }))
+        let firstFileURL = try XCTUnwrap(firstRecord.destinationURL)
+        XCTAssertEqual(
+            firstFileURL.deletingLastPathComponent().standardizedFileURL,
+            downloadsDir.standardizedFileURL,
+            "Downloaded file must remain strictly inside the chosen directory (zero path traversal)"
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: firstFileURL.path))
+        let firstContents = try String(contentsOf: firstFileURL, encoding: .utf8)
+        XCTAssertTrue(firstContents.contains("unsafe-filename sanitization fixture"))
+
+        try await waitUntilAsync(timeout: 5.0, description: "first download persisted in SQLite") {
+            let persisted = try await db.listDownloads(spaceID: spaceID)
+            return persisted.contains(where: { $0.id == firstRecord.id && $0.state == .completed })
+        }
+
+        // 2. Second download to same desired path -> collision-free ` (1).txt` without overwriting original.
+        engine.navigate(input: unsafeDownloadURL.absoluteString)
+        try await waitUntil(timeout: 10.0, description: "second unsafe-name download completes") {
+            engine.downloadManager.downloads.filter({ $0.state == .completed }).count == 2
+        }
+
+        let completedDownloads = engine.downloadManager.downloads.filter { $0.state == .completed }
+        let collisionRecord = try XCTUnwrap(completedDownloads.first(where: { $0.id != firstRecord.id }))
+        let collisionFileURL = try XCTUnwrap(collisionRecord.destinationURL)
+        let expectedCollisionName = "\(firstFileURL.deletingPathExtension().lastPathComponent) (1).txt"
+        XCTAssertEqual(collisionFileURL.lastPathComponent, expectedCollisionName)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: firstFileURL.path), "Original download file must not be overwritten")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: collisionFileURL.path), "Collision-free (1) download file must exist")
+
+        // 3. Slow download (/download/slow.txt) cancelled mid-flight -> transitions cleanly to .cancelled.
+        let previousDownloadIDs = Set(engine.downloadManager.downloads.map(\.id))
+        engine.navigate(input: fixtures.originA.url(for: "/download/slow.txt").absoluteString)
+
+        try await waitUntil(timeout: 10.0, description: "slow download starts inProgress") {
+            engine.downloadManager.downloads.contains(where: {
+                !previousDownloadIDs.contains($0.id) && $0.state == .inProgress
+            })
+        }
+
+        let slowRecord = try XCTUnwrap(
+            engine.downloadManager.downloads.first(where: { !previousDownloadIDs.contains($0.id) })
+        )
+        engine.cancelDownload(id: slowRecord.id)
+
+        try await waitUntil(timeout: 5.0, description: "slow download reaches cancelled state") {
+            engine.downloadManager.downloads.first(where: { $0.id == slowRecord.id })?.state == .cancelled
+        }
+        let cancelledRecord = try XCTUnwrap(engine.downloadManager.downloads.first(where: { $0.id == slowRecord.id }))
+        XCTAssertEqual(cancelledRecord.state, .cancelled)
+    }
+
+    // MARK: - Test 4: Live Find in Page (Next, Previous, No Match) & Page Zoom
+
+    func testLiveFindInPageNextPreviousNoMatchAndPageZoom() async throws {
+        let engine = makeDisposableEngine()
+        engine.navigate(input: fixtures.originA.url(for: "/find-page").absoluteString)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/find-page")
+        let webView = try XCTUnwrap(engine.activeWebView)
+
+        // Present find bar & search for matching phrase.
+        engine.presentFindBar()
+        XCTAssertTrue(engine.findState.isPresented)
+
+        engine.performFind(query: "Sequoia needle")
+        try await waitUntil(timeout: 5.0, description: "find matches 'Sequoia needle'") {
+            engine.findState.matchFound == true
+        }
+        XCTAssertEqual(engine.findState.matchFound, true)
+
+        // Find next (clear matchFound first so we prove the live WebKit callback resolves again).
+        engine.findState.matchFound = nil
+        engine.findNext()
+        try await waitUntil(timeout: 5.0, description: "findNext resolves matchFound == true") {
+            engine.findState.matchFound == true
+        }
+        XCTAssertEqual(engine.findState.matchFound, true)
+
+        // Find previous.
+        engine.findState.matchFound = nil
+        engine.findPrevious()
+        try await waitUntil(timeout: 5.0, description: "findPrevious resolves matchFound == true") {
+            engine.findState.matchFound == true
+        }
+        XCTAssertEqual(engine.findState.matchFound, true)
+
+        // Non-matching phrase -> matchFound == false.
+        engine.findState.matchFound = nil
+        engine.performFind(query: "DEFINITELY_NOT_ON_THIS_PAGE_999")
+        try await waitUntil(timeout: 5.0, description: "find reports no match") {
+            engine.findState.matchFound == false
+        }
+        XCTAssertEqual(engine.findState.matchFound, false)
+
+        // Dismiss find bar.
+        engine.dismissFindBar()
+        XCTAssertFalse(engine.findState.isPresented)
+        XCTAssertEqual(engine.findState.query, "")
+        XCTAssertNil(engine.findState.matchFound)
+
+        // Page zoom controls sync cleanly with live WKWebView.pageZoom.
+        XCTAssertEqual(webView.pageZoom, 1.0, accuracy: 0.001)
+        engine.zoomIn()
+        XCTAssertEqual(engine.activeTab.pageZoom, 1.1, accuracy: 0.001)
+        XCTAssertEqual(webView.pageZoom, 1.1, accuracy: 0.001)
+
+        engine.zoomIn()
+        XCTAssertEqual(engine.activeTab.pageZoom, 1.2, accuracy: 0.001)
+        XCTAssertEqual(webView.pageZoom, 1.2, accuracy: 0.001)
+
+        engine.zoomOut()
+        XCTAssertEqual(engine.activeTab.pageZoom, 1.1, accuracy: 0.001)
+        XCTAssertEqual(webView.pageZoom, 1.1, accuracy: 0.001)
+
+        engine.resetZoom()
+        XCTAssertEqual(engine.activeTab.pageZoom, 1.0, accuracy: 0.001)
+        XCTAssertEqual(webView.pageZoom, 1.0, accuracy: 0.001)
+    }
+
+    // MARK: - Test 5: Corrupt Database Preserved & Engine Recovers Gracefully
+
+    func testCorruptDatabasePreservedAndEngineRecoversGracefully() async throws {
+        let tempRoot = try makeTempDirectory(prefix: "p3-corrupt")
+        let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
+        let originalCorruptBytes = Data("SEQUOIA_CORRUPT_DATABASE_CANARY_BYTES_9876543210".utf8)
+        try originalCorruptBytes.write(to: dbURL, options: .atomic)
+
+        let recoveredDB = try BrowserDatabase.openOrRecover(at: dbURL)
+        let spaceID = UUID()
+        let engine = makeDisposableEngine(spaceIDs: [spaceID], storage: recoveredDB)
+        await engine.restoreSession()
+
+        let notice = try XCTUnwrap(
+            engine.databaseRecoveryNotice,
+            "Engine must surface DatabaseRecoveryNotice after corrupt DB recovery"
+        )
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: notice.corruptBackupURL.path),
+            "Corrupt database backup must exist on disk"
+        )
+        let preservedBytes = try Data(contentsOf: notice.corruptBackupURL)
+        XCTAssertEqual(
+            preservedBytes,
+            originalCorruptBytes,
+            "Corrupt database backup must preserve exact original bytes untouched"
+        )
+
+        // Register disposable Space and verify normal history, bookmarks, and FTS5 searches work on recovered DB.
+        await engine.persistSessionNow()
+        let pageURL = fixtures.originA.url(for: "/page-a").absoluteString
+        try await recoveredDB.recordHistoryVisit(
+            spaceID: spaceID,
+            url: pageURL,
+            title: "Recovered Sequoia History Entry",
+            visitedAt: Date()
+        )
+        _ = try await recoveredDB.upsertBookmark(
+            BookmarkRecord(
+                spaceID: spaceID,
+                title: "Recovered Sequoia Bookmark",
+                url: pageURL
+            )
+        )
+
+        let historyHits = try await recoveredDB.searchHistory(spaceID: spaceID, query: "Recovered", limit: 10)
+        let bookmarkHits = try await recoveredDB.searchBookmarks(spaceID: spaceID, query: "Bookmark", limit: 10)
+        XCTAssertEqual(historyHits.count, 1)
+        XCTAssertEqual(historyHits.first?.url, pageURL)
+        XCTAssertEqual(bookmarkHits.count, 1)
+        XCTAssertEqual(bookmarkHits.first?.url, pageURL)
+    }
+
+    // MARK: - Test 6: 30-Tab Lifetime Cleanup — Zero Leaked WKWebViews
+
+    func testThirtyTabLifetimeCleanupZeroLeakedWebViews() async throws {
+        let engine = makeDisposableEngine()
+        let pageAURL = fixtures.originA.url(for: "/page-a")
+
+        var allWeakWebViews: [(batch: Int, slot: Int, ref: Phase3WeakRef<WKWebView>)] = []
+        allWeakWebViews.reserveCapacity(30)
+
+        // Open, load, capture weak refs, and close 30 tabs in 6 batches of 5 to keep memory/time bounded.
+        for batchIndex in 0..<6 {
+            let batchRefs = try await runFiveTabLoadAndCloseBatch(engine: engine, url: pageAURL)
+            for (slotIndex, weakRef) in batchRefs.enumerated() {
+                allWeakWebViews.append((batch: batchIndex, slot: slotIndex, ref: weakRef))
+            }
+        }
+
+        XCTAssertEqual(allWeakWebViews.count, 30)
+        XCTAssertEqual(engine.registry.liveWebViewCount, 0)
+
+        // Drain MainActor, AppKit deferred window display/key-view cycle, CoreAnimation transactions,
+        // and autorelease pools up to 10.0s under multi-suite WebContent process churn.
+        let drainDeadline = Date().addingTimeInterval(10.0)
+        while Date() < drainDeadline {
+            let allReleased = autoreleasepool { () -> Bool in
+                testWindow?.makeFirstResponder(nil)
+                testWindow?.recalculateKeyViewLoop()
+                testWindow?.layoutIfNeeded()
+                testWindow?.displayIfNeeded()
+                NSApp.updateWindows()
+                CATransaction.flush()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                return allWeakWebViews.allSatisfy { $0.ref.value == nil }
+            }
+            if allReleased {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        let leakedEntries = allWeakWebViews.filter { $0.ref.value != nil }
+        let leakedCount = leakedEntries.count
+        if leakedCount > 0 {
+            let leakedLocations = leakedEntries
+                .map { "batch=\($0.batch):slot=\($0.slot)" }
+                .joined(separator: ", ")
+            print("[PERF] 30-tab lifetime cleanup: \(leakedCount)/30 leaked (\(leakedLocations))")
+        } else {
+            print("[PERF] 30-tab lifetime cleanup: 0/30 leaked")
+        }
+        XCTAssertEqual(leakedCount, 0, "Expected 0/30 leaked WKWebView instances after closing all tabs")
+    }
+
+    // MARK: - Helpers
+
+    private func runFiveTabLoadAndCloseBatch(
+        engine: BrowserEngine,
+        url: URL
+    ) async throws -> [Phase3WeakRef<WKWebView>] {
+        var openedIDs: [UUID] = []
+        var weakRefs: [Phase3WeakRef<WKWebView>] = []
+        openedIDs.reserveCapacity(5)
+        weakRefs.reserveCapacity(5)
+
+        for _ in 0..<5 {
+            let (tabID, weakRef) = autoreleasepool { () -> (UUID, Phase3WeakRef<WKWebView>) in
+                let tab = engine.openNewTab(url: url, activate: true)
+                let ref = attachAndCaptureWeakWebView(from: engine)
+                return (tab.id, ref)
+            }
+            openedIDs.append(tabID)
+            weakRefs.append(weakRef)
+        }
+
+        // Wait for all 5 tabs in the batch to finish loading, popping ObjC autoreleases each poll.
+        try await waitUntilAsync(timeout: 15.0, description: "batch of 5 tabs finishes loading") {
+            autoreleasepool {
+                for tabID in openedIDs {
+                    guard let tab = engine.tabStore.tab(withID: tabID),
+                          !tab.isLoading,
+                          let view = engine.registry.existingWebView(for: tabID),
+                          !view.isLoading,
+                          view.url != nil
+                    else {
+                        return false
+                    }
+                }
+                return true
+            }
+        }
+
+        autoreleasepool {
+            for tabID in openedIDs {
+                engine.closeTab(id: tabID)
+            }
+            containerView?.attach(engine.activeWebView)
+            testWindow?.makeFirstResponder(nil)
+            testWindow?.recalculateKeyViewLoop()
+            testWindow?.layoutIfNeeded()
+            testWindow?.displayIfNeeded()
+            NSApp.updateWindows()
+            CATransaction.flush()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        return weakRefs
+    }
+
+    private func makeTempDirectory(prefix: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SequoiaPhase3Tests", isDirectory: true)
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        temporaryDirectories.append(dir)
+        return dir
+    }
+
+    private func makeDisposableEngine(
+        spaceIDs: [UUID] = [UUID()],
+        storage: BrowserStorageManaging = NoOpBrowserStorage(),
+        destinationChooser: DownloadDestinationChoosing? = nil
+    ) -> BrowserEngine {
+        let spaces = spaceIDs.enumerated().map { index, id in
+            BrowserSpace(
+                id: id,
+                name: "Phase3 Space \(index + 1)",
+                dotColorHexDark: "#60A5FA",
+                dotColorHexLight: "#2563EB",
+                sortOrder: index
+            )
+        }
+        return makeDisposableEngine(
+            spaces: spaces,
+            activeSpaceID: spaces[0].id,
+            storage: storage,
+            destinationChooser: destinationChooser
+        )
+    }
+
+    private func makeDisposableEngine(
+        spaces: [BrowserSpace],
+        activeSpaceID: UUID,
+        storage: BrowserStorageManaging = NoOpBrowserStorage(),
+        destinationChooser: DownloadDestinationChoosing? = nil
+    ) -> BrowserEngine {
+        for space in spaces where !disposableSpaceIDs.contains(space.id) {
+            disposableSpaceIDs.append(space.id)
+        }
+        let tabStore = TabStore(spaces: spaces, activeSpaceID: activeSpaceID)
+        let engine = BrowserEngine(
+            runtime: RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected),
+            tabStore: tabStore,
+            registry: WebViewRegistry(),
+            urlResolver: URLResolver(),
+            commandSearch: CommandSearchEngine(),
+            storage: storage,
+            destinationChooser: destinationChooser,
+            settings: .default
+        )
+        activeEngines.append(engine)
+        return engine
+    }
+
+    private func attachActiveWebView(from engine: BrowserEngine) {
+        containerView?.attach(engine.activeWebView)
+        containerView?.layoutSubtreeIfNeeded()
+    }
+
+    private func attachAndCaptureWeakWebView(from engine: BrowserEngine) -> Phase3WeakRef<WKWebView> {
+        autoreleasepool {
+            let live = engine.activeWebView
+            containerView?.attach(live)
+            containerView?.layoutSubtreeIfNeeded()
+            return Phase3WeakRef(live)
+        }
+    }
+
+    private func waitForNavigation(
+        on engine: BrowserEngine,
+        expectedPercentEncodedPath: String,
+        timeout: TimeInterval = 15.0
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let error = engine.activeTab.lastError {
+                XCTFail("Navigation failed unexpectedly: \(error.message) (code \(error.errorCode))")
+                return
+            }
+
+            if !engine.activeTab.isStartPage,
+               !engine.activeTab.isLoading,
+               let webView = engine.activeWebView,
+               !webView.isLoading,
+               let liveURL = webView.url,
+               let components = URLComponents(url: liveURL, resolvingAgainstBaseURL: false),
+               components.percentEncodedPath == expectedPercentEncodedPath
+            {
+                let readyState = (try? await webView.evaluateJavaScript("document.readyState") as? String) ?? ""
+                if readyState == "complete" {
+                    return
+                }
+            }
+
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        XCTFail(
+            "Timed out waiting for navigation to \(expectedPercentEncodedPath) "
+                + "(tabURL=\(engine.activeTab.url?.absoluteString ?? "nil"), isLoading=\(engine.activeTab.isLoading))"
+        )
+    }
+
+    private func waitUntil(
+        timeout: TimeInterval,
+        description: String,
+        condition: @MainActor () -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() {
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTFail("Timed out waiting for condition: \(description)")
+    }
+
+    private func waitUntilAsync(
+        timeout: TimeInterval,
+        description: String,
+        condition: @MainActor () async throws -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if try await condition() {
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTFail("Timed out waiting for condition: \(description)")
+    }
+
+    private func drainMainRunLoop(milliseconds: Int) async {
+        let end = Date().addingTimeInterval(Double(milliseconds) / 1000.0)
+        while Date() < end {
+            autoreleasepool {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    private func evaluateString(_ expression: String, in webView: WKWebView) async throws -> String {
+        let result = try await webView.evaluateJavaScript(expression)
+        return try XCTUnwrap(result as? String, "Expected String from JS '\(expression)', got \(String(describing: result))")
+    }
+
+    private func callStorageFunction(
+        _ name: String,
+        argument: String?,
+        in webView: WKWebView
+    ) async throws -> [String: Any] {
+        let body: String
+        let args: [String: Any]
+        if let argument {
+            body = "return await window.sequoiaStorage.\(name)(token);"
+            args = ["token": argument]
+        } else {
+            body = "return await window.sequoiaStorage.\(name)();"
+            args = [:]
+        }
+
+        let raw = try await webView.callAsyncJavaScript(
+            body,
+            arguments: args,
+            in: nil,
+            contentWorld: .page
+        )
+        return try XCTUnwrap(raw as? [String: Any], "Expected dictionary from sequoiaStorage.\(name)")
+    }
+}

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 100 100" fill="none">
+  <defs>
+    <linearGradient id="squircleBg" x1="16" y1="8" x2="84" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#27272A"/>
+      <stop offset="100%" stop-color="#111113"/>
+    </linearGradient>
+    <linearGradient id="rimHighlight" x1="50" y1="4" x2="50" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.24"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="92" height="92" rx="22" fill="url(#squircleBg)"/>
+  <rect x="4.75" y="4.75" width="90.5" height="90.5" rx="21.25" stroke="url(#rimHighlight)" stroke-width="1.5"/>
+  
+  <path d="M26 30L46 30L58 72L38 72Z" fill="#FAFAFA" fill-opacity="0.95"/>
+  <path d="M54 30L74 30L58 72L46 50Z" fill="#FAFAFA" fill-opacity="0.45"/>
+</svg>

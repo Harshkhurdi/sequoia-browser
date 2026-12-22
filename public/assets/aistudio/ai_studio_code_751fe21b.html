@@ -1,0 +1,614 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Open-Source macOS Web Browser — Architecture & Tech Stack Comparison</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+
+    @page {
+      size: A4;
+      margin: 12mm;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      color: #1e293b;
+      background: #f1f5f9;
+      line-height: 1.5;
+      font-size: 13px;
+    }
+
+    .page {
+      max-width: 820px;
+      margin: 20px auto;
+      background: #ffffff;
+      padding: 28px 32px;
+      border-radius: 12px;
+      box-shadow: 0 8px 30px rgba(15, 23, 42, 0.08);
+    }
+
+    @media print {
+      body {
+        background: #ffffff;
+        font-size: 11.5px;
+      }
+      .page {
+        max-width: 100%;
+        margin: 0;
+        padding: 0;
+        box-shadow: none;
+        border-radius: 0;
+      }
+      .page-break {
+        page-break-before: always;
+        break-before: page;
+      }
+    }
+
+    /* Header */
+    .header {
+      background: linear-gradient(135deg, #0f172a 0%, #1e3a5f 100%);
+      color: #ffffff;
+      padding: 22px 24px;
+      border-radius: 10px;
+      margin-bottom: 18px;
+    }
+    .header .eyebrow {
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 1.2px;
+      color: #93c5fd;
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+    .header h1 {
+      font-size: 22px;
+      font-weight: 800;
+      letter-spacing: -0.3px;
+      margin-bottom: 6px;
+    }
+    .header p {
+      font-size: 12.5px;
+      color: #cbd5e1;
+    }
+
+    /* Context Grid */
+    .section-title {
+      font-size: 14.5px;
+      font-weight: 800;
+      color: #0f172a;
+      margin: 18px 0 10px;
+      padding-bottom: 5px;
+      border-bottom: 2px solid #e2e8f0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .context-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .context-card {
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .context-card .label {
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: #64748b;
+      font-weight: 700;
+      margin-bottom: 3px;
+    }
+    .context-card .value {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #0f172a;
+    }
+
+    .note-box {
+      background: #fffbeb;
+      border: 1px solid #fde68a;
+      border-left: 4px solid #f59e0b;
+      border-radius: 6px;
+      padding: 9px 12px;
+      font-size: 11.8px;
+      color: #78350f;
+      margin-bottom: 14px;
+    }
+
+    /* Table */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 10px 0 16px;
+      font-size: 11.8px;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid #e2e8f0;
+    }
+    th {
+      background: #f1f5f9;
+      color: #0f172a;
+      font-weight: 700;
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 2px solid #cbd5e1;
+    }
+    th.col-a {
+      background: #eff6ff;
+      color: #1d4ed8;
+    }
+    th.col-b {
+      background: #f0fdf4;
+      color: #15803d;
+    }
+    td {
+      padding: 7px 10px;
+      border-bottom: 1px solid #e2e8f0;
+      vertical-align: top;
+    }
+    tr:last-child td {
+      border-bottom: none;
+    }
+    tr:nth-child(even) td {
+      background: #fafbfc;
+    }
+    td.metric {
+      font-weight: 700;
+      color: #334155;
+      width: 22%;
+    }
+
+    /* Option Deep Dive Cards */
+    .option-card {
+      border: 1.5px solid #e2e8f0;
+      border-radius: 10px;
+      margin-bottom: 16px;
+      overflow: hidden;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    .option-card.opt-a {
+      border-color: #bfdbfe;
+    }
+    .option-card.opt-b {
+      border-color: #bbf7d0;
+    }
+
+    .option-header {
+      padding: 12px 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .opt-a .option-header {
+      background: #eff6ff;
+      border-bottom: 1px solid #bfdbfe;
+    }
+    .opt-b .option-header {
+      background: #f0fdf4;
+      border-bottom: 1px solid #bbf7d0;
+    }
+    .option-header h2 {
+      font-size: 15.5px;
+      font-weight: 800;
+    }
+    .opt-a .option-header h2 { color: #1e40af; }
+    .opt-b .option-header h2 { color: #166534; }
+
+    .badge {
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 999px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    .opt-a .badge {
+      background: #dbeafe;
+      color: #1d4ed8;
+    }
+    .opt-b .badge {
+      background: #dcfce7;
+      color: #15803d;
+    }
+
+    .option-body {
+      padding: 14px 16px;
+    }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+      margin-bottom: 12px;
+    }
+
+    .box-pros, .box-cons {
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .box-pros {
+      background: #f0fdf4;
+      border: 1px solid #dcfce7;
+    }
+    .box-cons {
+      background: #fef2f2;
+      border: 1px solid #fee2e2;
+    }
+    .box-pros h3 {
+      font-size: 12px;
+      color: #166534;
+      margin-bottom: 6px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    .box-cons h3 {
+      font-size: 12px;
+      color: #991b1b;
+      margin-bottom: 6px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    ul {
+      padding-left: 16px;
+    }
+    li {
+      margin-bottom: 4px;
+      font-size: 11.8px;
+    }
+    li:last-child {
+      margin-bottom: 0;
+    }
+
+    .stack-box {
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .stack-box h3 {
+      font-size: 11.8px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: #475569;
+      margin-bottom: 7px;
+    }
+    .stack-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 5px 14px;
+      font-size: 11.5px;
+    }
+    .stack-item strong {
+      color: #0f172a;
+    }
+
+    /* Roadmap */
+    .roadmap-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+      margin: 10px 0 16px;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    .phase {
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .phase-tag {
+      display: inline-block;
+      font-size: 10px;
+      font-weight: 800;
+      text-transform: uppercase;
+      background: #0f172a;
+      color: #ffffff;
+      padding: 2px 7px;
+      border-radius: 4px;
+      margin-bottom: 5px;
+    }
+    .phase h4 {
+      font-size: 12.5px;
+      color: #0f172a;
+      margin-bottom: 4px;
+    }
+    .phase p {
+      font-size: 11.5px;
+      color: #475569;
+    }
+
+    /* Friend Feedback Box */
+    .feedback-box {
+      background: linear-gradient(135deg, #eef2ff 0%, #f5f3ff 100%);
+      border: 1.5px solid #c7d2fe;
+      border-radius: 10px;
+      padding: 14px 16px;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    .feedback-box h3 {
+      font-size: 14px;
+      color: #3730a3;
+      margin-bottom: 6px;
+    }
+    .feedback-box p {
+      font-size: 12px;
+      color: #312e81;
+      margin-bottom: 8px;
+    }
+    .feedback-box ol {
+      padding-left: 18px;
+    }
+    .feedback-box li {
+      font-size: 12px;
+      color: #1e1b4b;
+      margin-bottom: 5px;
+    }
+
+    .footer {
+      margin-top: 14px;
+      text-align: center;
+      font-size: 10.5px;
+      color: #94a3b8;
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <!-- HEADER -->
+    <div class="header">
+      <div class="eyebrow">Personal Open-Source Project Brief</div>
+      <h1>Building a Custom macOS Web Browser</h1>
+      <p>Architecture comparison, strengths, weaknesses, and full tech stack for Option A (Swift + WebKit) vs. Option B (Electron + Chromium)</p>
+    </div>
+
+    <!-- PROJECT CONTEXT -->
+    <div class="section-title">1. Project Context & Constraints</div>
+    <div class="context-grid">
+      <div class="context-card">
+        <div class="label">Goal</div>
+        <div class="value">Build a personal, open-source macOS web browser using existing free engines (no building an HTML/JS engine from scratch).</div>
+      </div>
+      <div class="context-card">
+        <div class="label">Hardware & OS</div>
+        <div class="value">Apple M4 MacBook Air (fanless), 16 GB RAM, macOS Sequoia 15.6.</div>
+      </div>
+      <div class="context-card">
+        <div class="label">Budget</div>
+        <div class="value">$0 extra cost (free local macOS signing, free GitHub, 100% open-source libraries).</div>
+      </div>
+      <div class="context-card">
+        <div class="label">AI Development Workflow</div>
+        <div class="value">Google AI Pro: Antigravity (IDE & CLI builder) + Gemini App (planning) + Google AI Studio (debugging & Gemini API key).</div>
+      </div>
+    </div>
+
+    <div class="note-box">
+      <strong>Why we already ruled out forking Chromium or Firefox directly:</strong> Compiling full C++ browser engines from source requires 50–100+ GB of SSD space, heavy RAM swapping on 16 GB, and 1–3 hour initial builds that throttle a fanless MacBook Air. Experimental engines (Ladybird / Servo) are also skipped because they are still Alpha and not ready for daily browsing.
+    </div>
+
+    <!-- SIDE-BY-SIDE COMPARISON TABLE -->
+    <div class="section-title">2. Quick Side-by-Side Comparison</div>
+    <table>
+      <thead>
+        <tr>
+          <th>Category</th>
+          <th class="col-a">Option A: Swift + WebKit</th>
+          <th class="col-b">Option B: Electron + Chromium</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="metric">Browser Engine</td>
+          <td>Apple WebKit (<code>WKWebView</code>, built into macOS)</td>
+          <td>Chromium (Blink + V8, bundled via Electron)</td>
+        </tr>
+        <tr>
+          <td class="metric">Primary Language</td>
+          <td>Swift (SwiftUI + AppKit)</td>
+          <td>TypeScript (React + Tailwind CSS)</td>
+        </tr>
+        <tr>
+          <td class="metric">Finished App Size</td>
+          <td><strong>~10–20 MB</strong> (tiny)</td>
+          <td>~200–250 MB (bundles Chromium + Node.js)</td>
+        </tr>
+        <tr>
+          <td class="metric">RAM & Battery (M4 Air)</td>
+          <td><strong>Best possible</strong> (Safari-level speed & battery)</td>
+          <td>Heavier (~300–600 MB idle; 2–4 GB+ with many tabs)</td>
+        </tr>
+        <tr>
+          <td class="metric">Website Compatibility</td>
+          <td>High (same as Safari; rare Chrome-only site quirks)</td>
+          <td><strong>100% Chrome parity</strong> + full Chrome DevTools</td>
+        </tr>
+        <tr>
+          <td class="metric">Ad & Tracker Blocking</td>
+          <td>Native C++ <code>WKContentRuleList</code> (EasyList JSON)</td>
+          <td><code>@ghostery/adblocker-electron</code> (uBlock/EasyList)</td>
+        </tr>
+        <tr>
+          <td class="metric">Browser Extensions</td>
+          <td>No Chrome/Firefox store (supports Userscripts instead)</td>
+          <td>Partial Chrome extension support (requires extra work)</td>
+        </tr>
+        <tr>
+          <td class="metric">Streaming / DRM</td>
+          <td>YouTube works great; strict DRM (Netflix) is restricted in 3rd-party <code>WKWebView</code></td>
+          <td>YouTube works great; Netflix requires free Castlabs Electron Widevine fork</td>
+        </tr>
+        <tr>
+          <td class="metric">Security Patching</td>
+          <td><strong>Automatic</strong> via macOS system updates</td>
+          <td>Manual (update Electron & rebuild <code>.app</code> monthly)</td>
+        </tr>
+        <tr>
+          <td class="metric">AI Coding Speed</td>
+          <td>High, but AppKit/SwiftUI edge cases take debugging</td>
+          <td><strong>Very High</strong> (AI excels at React + Tailwind UI)</td>
+        </tr>
+        <tr>
+          <td class="metric">Platform Support</td>
+          <td>macOS only</td>
+          <td>macOS, Windows, and Linux</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <!-- OPTION A DEEP DIVE -->
+    <div class="page-break"></div>
+    <div class="section-title">3. Deep Dive: Both Finalist Options</div>
+
+    <div class="option-card opt-a">
+      <div class="option-header">
+        <h2>Option A: Native macOS Browser (Swift + WebKit)</h2>
+        <span class="badge">Best Speed &amp; Battery</span>
+      </div>
+      <div class="option-body">
+        <div class="two-col">
+          <div class="box-pros">
+            <h3>Strengths</h3>
+            <ul>
+              <li><strong>Ultra-lightweight on 16 GB RAM:</strong> Launches in under 0.5 seconds, uses minimal memory, and preserves all-day MacBook Air battery life.</li>
+              <li><strong>True native Mac feel:</strong> Automatic macOS frosted glass (vibrancy), native trackpad swipe gestures, crisp scrolling physics, and Touch ID/Passkey support.</li>
+              <li><strong>Zero engine maintenance:</strong> Apple automatically patches WebKit security vulnerabilities with regular macOS updates.</li>
+              <li><strong>Fast built-in ad blocker:</strong> WebKit's native C++ rule engine blocks ads at near-zero CPU overhead.</li>
+              <li><strong>Compiles in 2–4 seconds</strong> on an M4 chip with free Command Line Tools or Xcode 26.3.</li>
+            </ul>
+          </div>
+          <div class="box-cons">
+            <h3>Weaknesses</h3>
+            <ul>
+              <li><strong>No Chrome Web Store extensions:</strong> Cannot install uBlock Origin or React DevTools extensions (must use custom features + JS/CSS Userscripts instead).</li>
+              <li><strong>AppKit/SwiftUI bridging quirks:</strong> Wrapping <code>WKWebView</code> cleanly requires handling tricky macOS focus, keyboard shortcuts, downloads, and popup edge cases.</li>
+              <li><strong>Safari engine limitations:</strong> Occasional web apps built specifically for Chrome may behave slightly differently; uses Safari Web Inspector instead of Chrome DevTools.</li>
+              <li><strong>macOS-only:</strong> Cannot easily port to Windows or Linux later.</li>
+            </ul>
+          </div>
+        </div>
+        <div class="stack-box">
+          <h3>Option A — Complete Free Tech Stack (macOS 15.6 Compatible)</h3>
+          <div class="stack-grid">
+            <div class="stack-item"><strong>Language:</strong> Swift (Swift 6)</div>
+            <div class="stack-item"><strong>UI Layer:</strong> SwiftUI + AppKit (<code>NSViewRepresentable</code>)</div>
+            <div class="stack-item"><strong>Web Engine:</strong> Built-in macOS WebKit (<code>WKWebView</code>)</div>
+            <div class="stack-item"><strong>Profiles / Spaces:</strong> <code>WKWebsiteDataStore</code></div>
+            <div class="stack-item"><strong>Ad Blocker:</strong> <code>WKContentRuleListStore</code> + EasyList</div>
+            <div class="stack-item"><strong>Userscripts:</strong> <code>WKUserContentController</code> + <code>WKUserScript</code></div>
+            <div class="stack-item"><strong>Local Database:</strong> SwiftData or SQLite (<code>GRDB.swift</code>)</div>
+            <div class="stack-item"><strong>Secrets &amp; AI:</strong> macOS Keychain + native <code>URLSession</code> (Gemini API)</div>
+            <div class="stack-item"><strong>Build Tools:</strong> Swift Package Manager / Xcode 26.3 (free)</div>
+            <div class="stack-item"><strong>Output:</strong> Native Apple Silicon <code>.app</code> (~10–20 MB)</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- OPTION B DEEP DIVE -->
+    <div class="option-card opt-b">
+      <div class="option-header">
+        <h2>Option B: Web-Tech Browser (Electron + Chromium)</h2>
+        <span class="badge">Best Compatibility &amp; Custom UI</span>
+      </div>
+      <div class="option-body">
+        <div class="two-col">
+          <div class="box-pros">
+            <h3>Strengths</h3>
+            <ul>
+              <li><strong>100% Chrome web compatibility:</strong> Every modern web app (Figma, Google Docs, Notion, banking portals, WebGL/WebGPU) works identically to Chrome.</li>
+              <li><strong>Fastest UI customization:</strong> Design Arc-style sidebars, split panes, animations, and AI drawers rapidly using React + Tailwind CSS.</li>
+              <li><strong>Strongest AI coding accuracy:</strong> Antigravity and Gemini are exceptionally strong with TypeScript/React—fewer OS-level UI bugs.</li>
+              <li><strong>Built-in Chrome DevTools</strong> + easy network-level ad blocking + partial Chrome extension support.</li>
+              <li><strong>Cross-platform:</strong> Same codebase can also build for Windows and Linux if shared as open source.</li>
+            </ul>
+          </div>
+          <div class="box-cons">
+            <h3>Weaknesses</h3>
+            <ul>
+              <li><strong>Heavier RAM &amp; battery footprint:</strong> Bundles an entire Chromium browser + Node.js (~220 MB app size), using noticeably more memory on a 16 GB laptop.</li>
+              <li><strong>Manual security updates:</strong> Developer must periodically update Electron and rebuild the app to receive Chromium security patches.</li>
+              <li><strong>Less "native Mac" by default:</strong> Requires extra styling and Electron IPC work to mimic macOS menus, title bars, and trackpad feel.</li>
+              <li><strong>No Widevine DRM out of the box:</strong> Streaming sites like Netflix require swapping to the open-source Castlabs Electron build.</li>
+            </ul>
+          </div>
+        </div>
+        <div class="stack-box">
+          <h3>Option B — Complete Free Tech Stack</h3>
+          <div class="stack-grid">
+            <div class="stack-item"><strong>Language:</strong> TypeScript</div>
+            <div class="stack-item"><strong>Shell &amp; Engine:</strong> Electron v45+ (<code>BaseWindow</code> + <code>WebContentsView</code>)</div>
+            <div class="stack-item"><strong>UI Layer:</strong> React + Tailwind CSS + Lucide Icons</div>
+            <div class="stack-item"><strong>Bundler:</strong> <code>electron-vite</code> (instant hot-reload)</div>
+            <div class="stack-item"><strong>State Manager:</strong> Zustand (tabs, split-view, Spaces)</div>
+            <div class="stack-item"><strong>Profiles / Spaces:</strong> <code>session.fromPartition('persist:...')</code></div>
+            <div class="stack-item"><strong>Ad Blocker:</strong> <code>@ghostery/adblocker-electron</code></div>
+            <div class="stack-item"><strong>Local Database:</strong> SQLite (<code>better-sqlite3</code>)</div>
+            <div class="stack-item"><strong>Secrets &amp; AI:</strong> Electron <code>safeStorage</code> + <code>@google/genai</code> SDK</div>
+            <div class="stack-item"><strong>Packaging:</strong> Electron Forge / <code>electron-builder</code> (<code>arm64</code> <code>.dmg</code>)</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- BUILD ROADMAP -->
+    <div class="section-title">4. Planned 4-Phase Build Roadmap (Applies to Either Option)</div>
+    <div class="roadmap-grid">
+      <div class="phase">
+        <span class="phase-tag">Phase 1 — Core MVP</span>
+        <h4>Working Browser Window</h4>
+        <p>Smart URL/search bar, multi-tab management, back/forward/reload, loading indicator, macOS keyboard shortcuts (Cmd+T/W/L/R), and proper new-tab link handling.</p>
+      </div>
+      <div class="phase">
+        <span class="phase-tag">Phase 2 — Daily Driver</span>
+        <h4>Persistence &amp; Controls</h4>
+        <p>Local History &amp; Bookmarks database, session restore on relaunch, downloads manager, Find-in-Page (Cmd+F), page zoom, and Private/Incognito tabs.</p>
+      </div>
+      <div class="phase">
+        <span class="phase-tag">Phase 3 — Power Features</span>
+        <h4>Differentiation</h4>
+        <p>Built-in Ad &amp; Tracker Blocker (EasyList), isolated Spaces/Profiles (Personal vs. Work), Split-Screen view (two sites side-by-side), and custom Userscripts.</p>
+      </div>
+      <div class="phase">
+        <span class="phase-tag">Phase 4 — AI Assistant</span>
+        <h4>Built-in Gemini Sidebar</h4>
+        <p>Slide-over drawer powered by Google AI Studio key: summarize active webpage, chat with open tabs, and auto-group cluttered tabs.</p>
+      </div>
+    </div>
+
+    <!-- QUESTIONS FOR FRIEND -->
+    <div class="feedback-box">
+      <h3>What I'd Love Your Opinion On</h3>
+      <p>Given my M4 MacBook Air (16 GB RAM), $0 budget, and goal of building a clean, usable open-source browser with AI coding tools:</p>
+      <ol>
+        <li><strong>Option A (Swift + WebKit) vs. Option B (Electron + Chromium):</strong> Which trade-off do you think is smarter long-term—native Mac speed/battery/auto-security updates, OR full Chrome compatibility + faster React UI development?</li>
+        <li><strong>Dealbreakers:</strong> Would living without Chrome Web Store extensions (in Option A) or dealing with higher RAM usage (in Option B) bother you more as a daily driver?</li>
+        <li><strong>Layout &amp; Features:</strong> Between classic top tabs (Safari/Chrome) vs. a vertical sidebar with Spaces (Arc/Zen), what feels most useful—and are there any "must-have" browser features missing from the roadmap?</li>
+        <li><strong>Technical Pitfalls:</strong> Are there any hidden gotchas in <code>WKWebView</code> or Electron's <code>WebContentsView</code> that I should watch out for before writing Phase 1?</li>
+      </ol>
+    </div>
+
+    <div class="footer">
+      Prepared for Peer Review &bull; Open-Source macOS Web Browser Architecture Brief (Dec 2026)
+    </div>
+  </div>
+</body>
+</html>

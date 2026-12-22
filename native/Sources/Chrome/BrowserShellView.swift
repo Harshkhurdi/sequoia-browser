@@ -1,0 +1,465 @@
+import SwiftUI
+
+/// Root native Sequoia Browser shell coordinating all 3 tab architectures
+/// (Vertical Sidebar, Compact Top Bar, Classic Top Tabs), Start Page, Command Bar, and Settings Sheet.
+///
+/// **Zero-Reload Structural Invariant (Contract A):**
+/// `WebViewHostView` lives inside ONE single unmoved viewport child of the root `ZStack`—never
+/// inside a conditional branch on `tabArchitecture` or `sidebarCollapsed`. Switching between
+/// Side Bar, Collapsed Bar, Compact Top, and Classic Top only updates the viewport's leading/top
+/// padding insets, keeping the live `WKWebView` attached with zero reloads and intact DOM/scroll/form state.
+///
+/// **Compositing Invariant (§2.1):**
+/// Vibrancy (`NSVisualEffectView`) is applied ONLY to browser chrome and the Start Page.
+/// When a live web page is displayed, the viewport uses an opaque surface (`#111216` Dark / `#FFFFFF` Light)
+/// behind `WKWebView` with zero stacked blur.
+@MainActor
+public struct BrowserShellView<ExtraOverlay: View>: View {
+    @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public let engine: BrowserEngine
+    @Binding public var isCommandPalettePresented: Bool
+    @Binding public var commandPaletteOpensInNewTab: Bool
+    @Binding public var isSettingsPresented: Bool
+    @Binding public var isDownloadsPresented: Bool
+    @Binding public var isBookmarksPresented: Bool
+    public let addressFocusRequestID: UUID
+    /// Optional frozen date used by deterministic visual snapshot tests.
+    public let fixedClockDate: Date?
+    public let onBookmarkCurrentTab: (() -> Void)?
+    private let extraOverlay: () -> ExtraOverlay
+
+    @State private var dismissedRecoveryBackupURL: URL?
+
+    public init(
+        engine: BrowserEngine,
+        isCommandPalettePresented: Binding<Bool>,
+        commandPaletteOpensInNewTab: Binding<Bool>,
+        isSettingsPresented: Binding<Bool>,
+        isDownloadsPresented: Binding<Bool> = .constant(false),
+        isBookmarksPresented: Binding<Bool> = .constant(false),
+        addressFocusRequestID: UUID,
+        fixedClockDate: Date? = nil,
+        onBookmarkCurrentTab: (() -> Void)? = nil,
+        @ViewBuilder extraOverlay: @escaping () -> ExtraOverlay
+    ) {
+        self.engine = engine
+        self._isCommandPalettePresented = isCommandPalettePresented
+        self._commandPaletteOpensInNewTab = commandPaletteOpensInNewTab
+        self._isSettingsPresented = isSettingsPresented
+        self._isDownloadsPresented = isDownloadsPresented
+        self._isBookmarksPresented = isBookmarksPresented
+        self.addressFocusRequestID = addressFocusRequestID
+        self.fixedClockDate = fixedClockDate
+        self.onBookmarkCurrentTab = onBookmarkCurrentTab
+        self.extraOverlay = extraOverlay
+    }
+
+    private var settings: BrowserSettings { engine.settings }
+
+    private var isDark: Bool {
+        settings.theme.resolvedIsDark(systemColorScheme: systemColorScheme)
+    }
+
+    private var theme: SequoiaThemeTokens {
+        SequoiaThemeTokens.tokens(isDark: isDark)
+    }
+
+    private var viewportLeadingInset: CGFloat {
+        switch settings.tabArchitecture {
+        case .verticalSidebar:
+            return settings.sidebarCollapsed ? 0 : SequoiaLayoutMetrics.sidebarExpandedWidth
+        case .compactTop, .classicTop:
+            return 0
+        }
+    }
+
+    private var viewportTopInset: CGFloat {
+        switch settings.tabArchitecture {
+        case .verticalSidebar:
+            return settings.sidebarCollapsed ? SequoiaLayoutMetrics.sidebarCollapsedBarHeight : 0
+        case .compactTop:
+            return SequoiaLayoutMetrics.compactTopBarHeight
+        case .classicTop:
+            return SequoiaLayoutMetrics.classicTopTotalHeight
+        }
+    }
+
+    public var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .topLeading) {
+                // 1. SINGLE UNMOVED VIEWPORT SLOT (NEVER branched on tabArchitecture)
+                viewportContainer(
+                    viewportWidth: max(0, proxy.size.width - viewportLeadingInset)
+                )
+                .padding(.leading, viewportLeadingInset)
+                .padding(.top, viewportTopInset)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                // 2. ACTIVE CHROME BAR / SIDEBAR OVERLAY
+                activeChromeOverlay(availableWidth: proxy.size.width)
+
+                // 3. OPTIONAL EXTENSIBLE OVERLAY SLOT (Phase 3 Find bar / Downloads popover)
+                extraOverlay()
+                    .padding(.leading, viewportLeadingInset)
+                    .padding(.top, viewportTopInset)
+
+                // 3.5. DOWNLOADS & BOOKMARKS FROSTED POPOVERS (Phase 3)
+                if isDownloadsPresented {
+                    DownloadsPopoverView(
+                        engine: engine,
+                        isDark: isDark,
+                        onDismiss: {
+                            isDownloadsPresented = false
+                        }
+                    )
+                    .transition(.opacity)
+                    .zIndex(35)
+                }
+
+                if isBookmarksPresented {
+                    BookmarksPopoverView(
+                        engine: engine,
+                        isDark: isDark,
+                        onDismiss: {
+                            isBookmarksPresented = false
+                        }
+                    )
+                    .transition(.opacity)
+                    .zIndex(36)
+                }
+
+                // 4. SPOTLIGHT COMMAND BAR (⌘K)
+                if isCommandPalettePresented {
+                    CommandPaletteView(
+                        engine: engine,
+                        isDark: isDark,
+                        openInNewTab: commandPaletteOpensInNewTab,
+                        onDismiss: {
+                            isCommandPalettePresented = false
+                            commandPaletteOpensInNewTab = false
+                        },
+                        onOpenSettings: {
+                            isCommandPalettePresented = false
+                            isSettingsPresented = true
+                        },
+                        onNewTab: {
+                            engine.openNewTab()
+                        },
+                        onBookmarkCurrentTab: onBookmarkCurrentTab ?? {
+                            engine.toggleBookmarkForCurrentTab()
+                        }
+                    )
+                    .transition(.opacity)
+                    .zIndex(40)
+                }
+
+                // 5. SETTINGS SHEET (⌘,)
+                if isSettingsPresented {
+                    BrowserSettingsSheetView(
+                        engine: engine,
+                        isDark: isDark,
+                        onDismiss: {
+                            isSettingsPresented = false
+                        }
+                    )
+                    .transition(.opacity)
+                    .zIndex(50)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(WindowChromeConfigurator(themePreference: settings.theme))
+        .preferredColorScheme(settings.theme.preferredColorScheme)
+        .frame(minWidth: 640, minHeight: 460)
+        .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: settings.tabArchitecture)
+        .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: settings.sidebarCollapsed)
+        .animation(SequoiaMotion.commandPresent(reduceMotion: reduceMotion), value: isCommandPalettePresented)
+        .animation(SequoiaMotion.commandPresent(reduceMotion: reduceMotion), value: isSettingsPresented)
+        .animation(SequoiaMotion.commandPresent(reduceMotion: reduceMotion), value: isDownloadsPresented)
+        .animation(SequoiaMotion.commandPresent(reduceMotion: reduceMotion), value: isBookmarksPresented)
+        .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: engine.findState.isPresented)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sequoia.browserShell")
+    }
+
+    // MARK: - Single Unmoved Viewport Container
+
+    private func viewportContainer(viewportWidth: CGFloat) -> some View {
+        ZStack(alignment: .top) {
+            // Strictly opaque surface when rendering a live web page (zero double-stacked vibrancy).
+            if !engine.activeTab.isStartPage {
+                theme.viewportSurface
+                    .ignoresSafeArea()
+            }
+
+            // Permanently mounted WebView host: never recreated when layout changes.
+            WebViewHostView(webView: engine.activeWebView)
+                .opacity(engine.activeTab.isStartPage ? 0 : 1)
+                .allowsHitTesting(!engine.activeTab.isStartPage)
+                .accessibilityIdentifier("sequoia.viewport.webViewHost")
+
+            if engine.activeTab.isStartPage {
+                StartPageView(
+                    engine: engine,
+                    isDark: isDark,
+                    availableWidth: viewportWidth,
+                    fixedClockDate: fixedClockDate,
+                    onOpenCommandBar: {
+                        commandPaletteOpensInNewTab = false
+                        isCommandPalettePresented = true
+                    }
+                )
+            }
+
+            // Status / Recovery Banners (Database recovery, URL rejection, popup blocked, process termination, navigation error)
+            statusBannersOverlay
+
+            // Floating Find-in-Page bar positioned at top-right of viewport (never overlaps chrome)
+            if engine.findState.isPresented {
+                HStack {
+                    Spacer(minLength: 0)
+                    FindBarView(engine: engine, isDark: isDark)
+                }
+                .padding(.top, 10)
+                .padding(.trailing, 14)
+                .transition(.opacity)
+                .zIndex(20)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Active Chrome Switcher
+
+    @ViewBuilder
+    private func activeChromeOverlay(availableWidth: CGFloat) -> some View {
+        switch settings.tabArchitecture {
+        case .verticalSidebar:
+            VerticalSidebarChromeView(
+                engine: engine,
+                isDark: isDark,
+                focusRequestID: addressFocusRequestID,
+                onNewTab: handleNewTabAction,
+                onOpenCommandBar: openCommandPaletteInPlace,
+                onOpenSettings: openSettingsSheet,
+                onOpenDownloads: openDownloadsPopover
+            )
+
+        case .compactTop:
+            CompactTopChromeView(
+                engine: engine,
+                isDark: isDark,
+                focusRequestID: addressFocusRequestID,
+                availableWidth: availableWidth,
+                onNewTab: handleNewTabAction,
+                onOpenCommandBar: openCommandPaletteInPlace,
+                onOpenSettings: openSettingsSheet,
+                onOpenDownloads: openDownloadsPopover
+            )
+
+        case .classicTop:
+            ClassicTopChromeView(
+                engine: engine,
+                isDark: isDark,
+                focusRequestID: addressFocusRequestID,
+                availableWidth: availableWidth,
+                onNewTab: handleNewTabAction,
+                onOpenCommandBar: openCommandPaletteInPlace,
+                onOpenSettings: openSettingsSheet,
+                onOpenDownloads: openDownloadsPopover
+            )
+        }
+    }
+
+    // MARK: - Status & Recovery Banners
+
+    @ViewBuilder
+    private var statusBannersOverlay: some View {
+        VStack(spacing: 6) {
+            if let recovery = engine.databaseRecoveryNotice,
+               dismissedRecoveryBackupURL != recovery.corruptBackupURL
+            {
+                statusBanner(
+                    icon: "externaldrive.badge.exclamationmark",
+                    iconColor: Color(hex: isDark ? "#FB923C" : "#EA580C"),
+                    message: "Database recovery active: previous file preserved at \(recovery.corruptBackupURL.lastPathComponent).",
+                    actionTitle: "Dismiss",
+                    isProminent: false
+                ) {
+                    dismissedRecoveryBackupURL = recovery.corruptBackupURL
+                }
+                .accessibilityIdentifier("sequoia.banner.databaseRecovery")
+            }
+
+            if let rejection = engine.lastRejectionNotice {
+                statusBanner(
+                    icon: "hand.raised.fill",
+                    iconColor: Color(hex: isDark ? "#FB923C" : "#EA580C"),
+                    message: rejection.userMessage,
+                    actionTitle: "Dismiss",
+                    isProminent: false
+                ) {
+                    engine.lastRejectionNotice = nil
+                }
+                .accessibilityIdentifier("sequoia.banner.rejection")
+            }
+
+            if let popupNotice = engine.lastPopupBlockedNotice {
+                statusBanner(
+                    icon: "rectangle.badge.xmark",
+                    iconColor: Color(hex: isDark ? "#FB923C" : "#EA580C"),
+                    message: popupNotice,
+                    actionTitle: "Dismiss",
+                    isProminent: false
+                ) {
+                    engine.lastPopupBlockedNotice = nil
+                }
+                .accessibilityIdentifier("sequoia.banner.popupBlocked")
+            }
+
+            if engine.activeTab.isWebContentTerminated {
+                statusBanner(
+                    icon: "exclamationmark.triangle.fill",
+                    iconColor: Color(hex: isDark ? "#F87171" : "#DC2626"),
+                    message: "Web content process terminated. Reload manually to recover (forms are not resubmitted automatically).",
+                    actionTitle: "Reload Page",
+                    isProminent: true
+                ) {
+                    engine.reload()
+                }
+                .accessibilityIdentifier("sequoia.banner.terminated")
+            } else if let error = engine.activeTab.lastError {
+                statusBanner(
+                    icon: error.isCertificateError ? "lock.slash.fill" : "wifi.exclamationmark",
+                    iconColor: Color(hex: isDark ? "#F87171" : "#DC2626"),
+                    message: error.message,
+                    actionTitle: "Retry",
+                    isProminent: false
+                ) {
+                    engine.retryFailedNavigation()
+                }
+                .accessibilityIdentifier("sequoia.banner.navigationError")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+    }
+
+    private func statusBanner(
+        icon: String,
+        iconColor: Color,
+        message: String,
+        actionTitle: String,
+        isProminent: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let radius = settings.cornerRadiusID
+        let palette = settings.paletteID.tokens
+
+        return HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(iconColor)
+
+            Text(message)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(theme.textPrimary)
+                .lineLimit(2)
+
+            Spacer(minLength: 8)
+
+            Button(actionTitle, action: action)
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(
+                    isProminent ? palette.accentForeground(isDark: isDark) : theme.textPrimary
+                )
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    radius.innerShape.fill(
+                        isProminent ? palette.accent(isDark: isDark) : theme.controlHoverFill.color
+                    )
+                )
+                .overlay(
+                    radius.innerShape.strokeBorder(
+                        isProminent ? Color.clear : theme.controlBorder.color,
+                        lineWidth: 1
+                    )
+                )
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            radius.outerShape.fill(theme.dialogSurface.color)
+        )
+        .overlay(
+            radius.outerShape.strokeBorder(theme.dialogBorder.color, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(isDark ? 0.35 : 0.12), radius: 10, y: 4)
+    }
+
+    // MARK: - Actions
+
+    private func handleNewTabAction() {
+        switch settings.newTabMode {
+        case .startPage:
+            engine.openNewTab()
+        case .commandBar:
+            commandPaletteOpensInNewTab = true
+            isSettingsPresented = false
+            isCommandPalettePresented = true
+        }
+    }
+
+    private func openCommandPaletteInPlace() {
+        commandPaletteOpensInNewTab = false
+        isSettingsPresented = false
+        isDownloadsPresented = false
+        isBookmarksPresented = false
+        isCommandPalettePresented = true
+    }
+
+    private func openSettingsSheet() {
+        isCommandPalettePresented = false
+        isDownloadsPresented = false
+        isBookmarksPresented = false
+        isSettingsPresented = true
+    }
+
+    private func openDownloadsPopover() {
+        isCommandPalettePresented = false
+        isSettingsPresented = false
+        isBookmarksPresented = false
+        isDownloadsPresented.toggle()
+    }
+}
+
+public extension BrowserShellView where ExtraOverlay == EmptyView {
+    init(
+        engine: BrowserEngine,
+        isCommandPalettePresented: Binding<Bool>,
+        commandPaletteOpensInNewTab: Binding<Bool>,
+        isSettingsPresented: Binding<Bool>,
+        isDownloadsPresented: Binding<Bool> = .constant(false),
+        isBookmarksPresented: Binding<Bool> = .constant(false),
+        addressFocusRequestID: UUID,
+        fixedClockDate: Date? = nil,
+        onBookmarkCurrentTab: (() -> Void)? = nil
+    ) {
+        self.init(
+            engine: engine,
+            isCommandPalettePresented: isCommandPalettePresented,
+            commandPaletteOpensInNewTab: commandPaletteOpensInNewTab,
+            isSettingsPresented: isSettingsPresented,
+            isDownloadsPresented: isDownloadsPresented,
+            isBookmarksPresented: isBookmarksPresented,
+            addressFocusRequestID: addressFocusRequestID,
+            fixedClockDate: fixedClockDate,
+            onBookmarkCurrentTab: onBookmarkCurrentTab,
+            extraOverlay: { EmptyView() }
+        )
+    }
+}

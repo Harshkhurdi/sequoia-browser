@@ -1,0 +1,389 @@
+import AppKit
+import SwiftUI
+import WebKit
+
+@MainActor
+private final class SequoiaAppLifecycleDelegate: NSObject, NSApplicationDelegate {
+    weak var engine: BrowserEngine?
+    var isRunningTests = false
+    private var isFlushingTermination = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !isRunningTests, let engine, !isFlushingTermination else {
+            return .terminateNow
+        }
+        isFlushingTermination = true
+        Task { @MainActor in
+            await engine.persistSessionNow()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+}
+
+@main
+struct SequoiaBrowserApp: App {
+    @NSApplicationDelegateAdaptor(SequoiaAppLifecycleDelegate.self)
+    private var appDelegate
+
+    @State private var engine: BrowserEngine
+    @State private var addressFocusRequestID = UUID()
+    @State private var isCommandPalettePresented = false
+    @State private var commandPaletteOpensInNewTab = false
+    @State private var isSettingsPresented = false
+    @State private var isDownloadsPresented = false
+    @State private var isBookmarksPresented = false
+
+    private let runtime: RuntimeEnvironment
+    private let windowState: ShellWindowState
+    private let preferencesStore: PreferencesStore?
+
+    init() {
+        let detected = RuntimeEnvironment.detect()
+        self.runtime = detected
+        self.windowState = ShellWindowState.initial(for: detected)
+
+        if detected.isRunningTests {
+            self.preferencesStore = nil
+            _engine = State(initialValue: BrowserEngine(runtime: detected))
+        } else {
+            let prefs = PreferencesStore(runtime: detected)
+            self.preferencesStore = prefs
+            let savedSettings = prefs.loadSettings()
+
+            let storage: BrowserStorageManaging
+            do {
+                let dbURL = BrowserDatabase.defaultDatabaseURL(for: detected)
+                storage = try BrowserDatabase.openOrRecover(at: dbURL)
+            } catch {
+                storage = NoOpBrowserStorage()
+            }
+
+            let createdEngine = BrowserEngine(
+                runtime: detected,
+                storage: storage,
+                settings: savedSettings
+            )
+            createdEngine.onSettingsChanged = { updated in
+                prefs.saveSettings(updated)
+            }
+            _engine = State(initialValue: createdEngine)
+        }
+    }
+
+    var body: some Scene {
+        WindowGroup(windowState.title) {
+            SequoiaAppRootView(
+                runtime: runtime,
+                windowState: windowState,
+                engine: engine,
+                isCommandPalettePresented: $isCommandPalettePresented,
+                commandPaletteOpensInNewTab: $commandPaletteOpensInNewTab,
+                isSettingsPresented: $isSettingsPresented,
+                isDownloadsPresented: $isDownloadsPresented,
+                isBookmarksPresented: $isBookmarksPresented,
+                addressFocusRequestID: addressFocusRequestID
+            )
+            .task {
+                appDelegate.isRunningTests = runtime.isRunningTests
+                appDelegate.engine = engine
+                guard !runtime.isRunningTests else { return }
+                await engine.restoreSession()
+            }
+        }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1180, height: 760)
+        .defaultLaunchBehavior(runtime.isRunningTests ? .suppressed : .presented)
+        .commands {
+            SequoiaBrowserCommands(
+                engine: engine,
+                onTriggerNewTab: handleNewTabTrigger,
+                onToggleCommandPalette: {
+                    isSettingsPresented = false
+                    isDownloadsPresented = false
+                    isBookmarksPresented = false
+                    commandPaletteOpensInNewTab = false
+                    isCommandPalettePresented.toggle()
+                },
+                onToggleSettings: {
+                    isCommandPalettePresented = false
+                    isDownloadsPresented = false
+                    isBookmarksPresented = false
+                    isSettingsPresented.toggle()
+                },
+                onToggleDownloads: {
+                    isCommandPalettePresented = false
+                    isSettingsPresented = false
+                    isBookmarksPresented = false
+                    isDownloadsPresented.toggle()
+                },
+                onToggleBookmarks: {
+                    isCommandPalettePresented = false
+                    isSettingsPresented = false
+                    isDownloadsPresented = false
+                    isBookmarksPresented.toggle()
+                },
+                onFocusAddressBar: {
+                    isCommandPalettePresented = false
+                    isSettingsPresented = false
+                    isDownloadsPresented = false
+                    isBookmarksPresented = false
+                    addressFocusRequestID = UUID()
+                }
+            )
+        }
+    }
+
+    private func handleNewTabTrigger() {
+        switch engine.settings.newTabMode {
+        case .startPage:
+            engine.openNewTab()
+        case .commandBar:
+            isSettingsPresented = false
+            isDownloadsPresented = false
+            isBookmarksPresented = false
+            commandPaletteOpensInNewTab = true
+            isCommandPalettePresented = true
+        }
+    }
+}
+
+// MARK: - Native Menu Bar & Keyboard Commands (Contract D, preserving ⌘M Minimize & reserving ⇧⌘M)
+
+private struct SequoiaBrowserCommands: Commands {
+    let engine: BrowserEngine
+    let onTriggerNewTab: () -> Void
+    let onToggleCommandPalette: () -> Void
+    let onToggleSettings: () -> Void
+    let onToggleDownloads: () -> Void
+    let onToggleBookmarks: () -> Void
+    let onFocusAddressBar: () -> Void
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button("Settings…") {
+                onToggleSettings()
+            }
+            .keyboardShortcut(",", modifiers: .command)
+        }
+
+        CommandGroup(replacing: .newItem) {
+            Button("New Tab") {
+                onTriggerNewTab()
+            }
+            .keyboardShortcut("t", modifiers: .command)
+
+            Button("New Private Tab") {
+                engine.openNewPrivateTab()
+            }
+            .keyboardShortcut("n", modifiers: [.command, .shift])
+
+            Button("Reopen Closed Tab") {
+                engine.reopenClosedTab()
+            }
+            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .disabled(!engine.canReopenClosedTab)
+
+            Divider()
+
+            Button("Open Command Bar") {
+                onToggleCommandPalette()
+            }
+            .keyboardShortcut("k", modifiers: .command)
+
+            Button("Focus Address Bar") {
+                onFocusAddressBar()
+            }
+            .keyboardShortcut("l", modifiers: .command)
+
+            Divider()
+
+            Button("Close Tab") {
+                engine.closeTab()
+            }
+            .keyboardShortcut("w", modifiers: .command)
+        }
+
+        CommandGroup(after: .textEditing) {
+            Divider()
+
+            Button("Find…") {
+                engine.presentFindBar()
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            .disabled(engine.activeTab.isStartPage)
+
+            Button("Find Next") {
+                engine.findNext()
+            }
+            .keyboardShortcut("g", modifiers: .command)
+            .disabled(!engine.findState.isPresented || engine.findState.query.isEmpty)
+
+            Button("Find Previous") {
+                engine.findPrevious()
+            }
+            .keyboardShortcut("g", modifiers: [.command, .shift])
+            .disabled(!engine.findState.isPresented || engine.findState.query.isEmpty)
+        }
+
+        CommandMenu("History") {
+            Button("Back") {
+                engine.goBack()
+            }
+            .keyboardShortcut("[", modifiers: .command)
+            .disabled(!engine.activeTab.effectiveCanGoBack)
+
+            Button("Forward") {
+                engine.goForward()
+            }
+            .keyboardShortcut("]", modifiers: .command)
+            .disabled(!engine.activeTab.effectiveCanGoForward)
+
+            Divider()
+
+            Button("Reload Page") {
+                engine.reload()
+            }
+            .keyboardShortcut("r", modifiers: .command)
+            .disabled(engine.activeTab.isStartPage)
+
+            Button("Reload Page From Origin") {
+                engine.hardReload()
+            }
+            .keyboardShortcut("r", modifiers: [.command, .shift])
+            .disabled(engine.activeTab.isStartPage)
+
+            Button("Stop Loading") {
+                engine.stopLoading()
+            }
+            .keyboardShortcut(".", modifiers: .command)
+            .disabled(!engine.activeTab.isLoading)
+
+            Divider()
+
+            Button("Bookmarks & History") {
+                onToggleBookmarks()
+            }
+            .keyboardShortcut("b", modifiers: [.command, .option])
+
+            Button("Downloads") {
+                onToggleDownloads()
+            }
+            .keyboardShortcut("l", modifiers: [.command, .option])
+        }
+
+        CommandMenu("Bookmarks") {
+            Button(engine.isCurrentTabBookmarked ? "Remove Bookmark" : "Bookmark This Page") {
+                engine.toggleBookmarkForCurrentTab()
+            }
+            .keyboardShortcut("d", modifiers: .command)
+            .disabled(engine.activeTab.isStartPage || engine.activeTab.isPrivate)
+
+            Button("Show Bookmarks & History") {
+                onToggleBookmarks()
+            }
+        }
+
+        CommandMenu("View") {
+            Button(engine.settings.sidebarCollapsed ? "Show Sidebar" : "Hide Sidebar") {
+                engine.toggleSidebarCollapsed()
+            }
+            .keyboardShortcut("b", modifiers: .command)
+
+            Button(engine.settings.isTabsOnTop ? "Move Tabs to Side" : "Move Tabs to Top") {
+                engine.toggleTabPosition()
+            }
+
+            Divider()
+
+            Button("Zoom In") {
+                engine.zoomIn()
+            }
+            .keyboardShortcut("+", modifiers: .command)
+
+            Button("Zoom Out") {
+                engine.zoomOut()
+            }
+            .keyboardShortcut("-", modifiers: .command)
+
+            Button("Actual Size") {
+                engine.resetZoom()
+            }
+            .keyboardShortcut("0", modifiers: .command)
+        }
+
+        CommandMenu("Tabs") {
+            Button("Duplicate Tab") {
+                engine.duplicateTab()
+            }
+
+            Button(engine.activeTab.isPinned ? "Unpin Tab" : "Pin Tab") {
+                engine.togglePin()
+            }
+            .disabled(engine.activeTab.isPrivate)
+
+            Divider()
+
+            Button("Next Tab") {
+                engine.selectNextTab()
+            }
+            .keyboardShortcut(.tab, modifiers: .control)
+
+            Button("Previous Tab") {
+                engine.selectPreviousTab()
+            }
+            .keyboardShortcut(.tab, modifiers: [.control, .shift])
+
+            Divider()
+
+            ForEach(1...9, id: \.self) { index in
+                Button(index == 9 ? "Last Tab" : "Tab \(index)") {
+                    engine.selectTabAtNumberKey(index)
+                }
+                .keyboardShortcut(KeyEquivalent(Character("\(index)")), modifiers: .command)
+            }
+        }
+    }
+}
+
+// MARK: - Root Container
+
+private struct SequoiaAppRootView: View {
+    let runtime: RuntimeEnvironment
+    let windowState: ShellWindowState
+    let engine: BrowserEngine
+    @Binding var isCommandPalettePresented: Bool
+    @Binding var commandPaletteOpensInNewTab: Bool
+    @Binding var isSettingsPresented: Bool
+    @Binding var isDownloadsPresented: Bool
+    @Binding var isBookmarksPresented: Bool
+    let addressFocusRequestID: UUID
+
+    var body: some View {
+        if runtime.isRunningTests {
+            HostedTestPlaceholderView(state: windowState)
+        } else {
+            BrowserShellView(
+                engine: engine,
+                isCommandPalettePresented: $isCommandPalettePresented,
+                commandPaletteOpensInNewTab: $commandPaletteOpensInNewTab,
+                isSettingsPresented: $isSettingsPresented,
+                isDownloadsPresented: $isDownloadsPresented,
+                isBookmarksPresented: $isBookmarksPresented,
+                addressFocusRequestID: addressFocusRequestID
+            )
+            .frame(minWidth: 680, minHeight: 500)
+        }
+    }
+}
+
+private struct HostedTestPlaceholderView: View {
+    let state: ShellWindowState
+
+    var body: some View {
+        Text(state.subtitle)
+            .font(.system(size: 12, design: .monospaced))
+            .padding(24)
+            .frame(minWidth: 320, minHeight: 200)
+    }
+}

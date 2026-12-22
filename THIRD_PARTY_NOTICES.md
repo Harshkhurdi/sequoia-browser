@@ -1,0 +1,78 @@
+# Dependency and rights inventory
+
+This document distinguishes planned tools, research candidates and actual imports. The first milestone is personal use on one Mac. The GitHub repository is public. Check rights before committing third-party material, even during local development.
+
+## Planned tools and system components
+
+| Component | Role and terms |
+| --- | --- |
+| [Swift](https://www.swift.org/about/) | Open-source language and compiler |
+| [Xcode and the Apple SDKs](https://www.apple.com/legal/sla/docs/xcode.pdf) | Apple-licensed tools and system frameworks. Use local signing. No paid membership for this workflow |
+| [WebKit](https://webkit.org/licensing-webkit/) | System WKWebView, WebKit includes LGPL and BSD components. Do not bundle a separate engine |
+| [SQLite](https://www.sqlite.org/copyright.html) | Public-domain system SQLite with FTS5 |
+| [GRDB.swift](https://github.com/groue/GRDB.swift/tree/v7.12.1) | Planned Phase 3 dependency, MIT. Retain its upstream copyright and permission notice with the dependency |
+| [XcodeGen](https://github.com/yonaskolb/XcodeGen) | MIT, build tool only |
+| [SwiftLint](https://github.com/realm/SwiftLint), [SwiftFormat](https://github.com/nicklockwood/SwiftFormat) | Optional MIT development tools |
+| [resvg](https://github.com/linebender/resvg) | Optional MPL-2.0 icon rendering tool |
+
+Keep a record of source URL, pinned version, license, copyright, required notices, usage and local modifications for each new dependency or asset. Do not bundle the React demo, node_modules, secrets, third-party fonts, screenshots or demo content in the executable. Verify brand, wallpaper and album artwork rights separately. Use system fonts through system APIs.
+
+## Project shortlist
+
+Use this list to start the [reuse evaluation](AGENTS.md#reuse-before-implementation). These are evaluation candidates. Listing a project here does not add it to the app. The version links identify examples for inspection. Recheck maintenance, unresolved issues, security advisories, the exact source license and target compatibility when adopting or upgrading. A newer release or a better-supported alternative can win on current evidence.
+
+| Phase | Upstream candidate | What to evaluate |
+| --- | --- | --- |
+| 0 | [XcodeGen](https://github.com/yonaskolb/XcodeGen) · MIT | Generate the project, shared scheme and test target from the existing template. Record the installed version. |
+| 1 | [Swift Collections](https://github.com/apple/swift-collections/tree/1.7.8) · Apache 2.0 with Swift runtime exception | OrderedCollections for stable tab order when standard types become unwieldy. Inspect the [Swift 6.2 manifest](https://github.com/apple/swift-collections/blob/1.7.8/Package@swift-6.2.swift) and confirm actual resolution under Xcode 26.3. |
+| 2 | [Fuse](https://github.com/krisk/fuse-swift) | Test local fuzzy matching, Unicode, ranking and latency. The [legacy 1.4.0 license](https://github.com/krisk/fuse-swift/blob/1.4.0/LICENSE) is MIT. The rewritten main line lists Apache 2.0. Check the exact stable tag, API and maintenance before selection. |
+| 2 and 6 | [SnapshotTesting](https://github.com/pointfreeco/swift-snapshot-testing/tree/1.19.7) · MIT | Test-only comparison of deterministic chrome in light and dark mode. Inspect build cost and keep testing libraries out of the app. |
+| 3 | [GRDB.swift](https://github.com/groue/GRDB.swift/tree/v7.12.1) · MIT | Use the existing migration, transaction and full-text search facilities. Test on the system SQLite build. |
+| 4 | [AdGuard SafariConverterLib](https://github.com/AdguardTeam/SafariConverterLib/tree/v4.3.4) · GPLv3 and [EasyList / EasyPrivacy terms](https://easylist.to/pages/licence.html) | Evaluate the official offline converter and properly licensed lists for WKContentRuleList. Inspect converter, source lists, exceptions and generated data separately. Keep build tools outside the app. |
+| 5 | [AudioKit](https://github.com/AudioKit/AudioKit/tree/5.7.2) · MIT | Evaluate only the audio processing the built-in frameworks do not already cover. Check each additional DSP module's license, CPU and real-time behavior. |
+| 6 | [SwiftLint](https://github.com/realm/SwiftLint) and [SwiftFormat](https://github.com/nicklockwood/SwiftFormat) · MIT | Optional native checks. Reuse mature tools for analysis and formatting without changing the prototype. |
+
+### Browser implementations worth studying
+
+- [Zigzag](https://github.com/ZigaoWang/zigzag) includes [tab algorithms](https://github.com/ZigaoWang/zigzag/blob/main/Zigzag/Tabs/TabTree.swift), sleep policy and command search. Its full build specifies Xcode 27. Evaluate individual compatible modules and tests under their exact licenses. Retain applicable Apache 2.0 attribution and NOTICE material. Exclude its name, logo and app icon.
+- [Crest](https://github.com/crest-browser/Crest) is useful for Spaces and session behavior. Its WebKit configuration also embeds a .NET core. Inspect MPL 2.0 obligations before any file reuse. Avoid adding another runtime or Chromium for these features.
+- [DuckDuckGo Apple Browsers](https://github.com/duckduckgo/apple-browsers) provides examples of WebKit integration, permissions and privacy tests. Review individual Apache 2.0 sources. Exclude the private Duck Sans dependency, proprietary assets, production services and team signing configuration.
+
+## Adoption records
+
+No native runtime third-party Swift package is integrated in Phase 0 (GRDB is deferred to Phase 3). The lead adds one record here for each adopted tool, package, copied module, test fixture, asset, or data set in the same change as adoption. Keep the installed inventory distinct from this shortlist.
+
+### Phase 0 · XcodeGen (Build Tool Only)
+
+- **Identity:** Phase 0; project, shared scheme, Info.plist, and entitlements generation from `native/project.yml`; upstream [https://github.com/yonaskolb/XcodeGen](https://github.com/yonaskolb/XcodeGen); exact installed tag/version `2.49.1` (Homebrew formula `xcodegen` from `https://github.com/yonaskolb/XcodeGen/archive/refs/tags/2.49.1.tar.gz`); affected paths `native/project.yml`, `native/SequoiaBrowser.xcodeproj/`, `native/Config/Info.plist`, `native/Config/SequoiaBrowser.entitlements`; owner: Lead.
+- **Scope:** Build tool only (not linked or bundled into `SequoiaBrowser.app` or `SequoiaBrowserTests.xctest`); no runtime transitive packages and no Xcode build plugins.
+- **Rights:** MIT License (copyright Yonas Kolb and contributors at tag `2.49.1`); build-time invocation only, no upstream source copied into the repository.
+- **Verification:** Evaluated against hand-maintained `.xcodeproj` files and SwiftPM-only executables (SwiftPM cannot natively bundle a macOS `.app` with `Info.plist`, `AppIcon.icns`, sandbox entitlements, and hosted `XCTest` targets cleanly without Xcode project metadata). Free local Homebrew installation; verified on Apple Silicon (`arm64`), macOS 15.6, Xcode 26.3 (`17C529`), macOS SDK 26.2, Swift 6.2.4; zero runtime bundle cost (`SequoiaBrowser.app` is 708 KiB allocated / 712,767 logical bytes) and zero network access during generation, build, test, or launch.
+- **Maintenance:** Homebrew `xcodegen` / GitHub releases; reviewed `2026-12-22`; rollback: retain or regenerate `native/SequoiaBrowser.xcodeproj` from `native/project.yml` or revert the Phase 0 scaffold commit.
+
+### Phase 0 · Finder App Icon Provenance
+
+- **Identity:** Phase 0; Finder/Dock application icon `native/Resources/AppIcon.icns`; generated locally from repository-owned artwork `design-assets/logo-prism-slash.png` (`1024×1024` RGBA PNG) using Apple system tools `sips` and `iconutil`; owner: Lead.
+- **Scope:** App bundle resource (`SequoiaBrowser.app/Contents/Resources/AppIcon.icns`, referenced by `CFBundleIconFile = AppIcon`).
+- **Rights:** Original project artwork checked into `design-assets/`; no third-party icon pack or `resvg` dependency required.
+- **Intentional mark comparison (`16pt`, `52pt`, `512pt`):** `design-assets/logo-prism-slash.svg` (`M44 26L76 26L56 76L24 76Z` + `M59 42L82 42L68 76L45 76Z`, rim stops `0.28/0.04/0.24`) is slightly more inset than the in-app `BrandLogo.tsx` mark (`M44 24L77 24L56 76L23 76Z` + `M59 41L83 41L69 76L45 76Z`, rim stops `0.32/0.06/0.28`) to maintain optical balance inside the macOS Finder squircle at 512pt while keeping 16pt/52pt in-app legibility sharp.
+
+### Phase 3 · GRDB.swift (Runtime Persistence & SQLite FTS5)
+
+- **Identity:** Phase 3; local SQLite persistence, WAL DatabasePool, DatabaseMigrator, transactional FTS5 search indexes, and crash-safe session storage; upstream [https://github.com/groue/GRDB.swift](https://github.com/groue/GRDB.swift); exact tag `v7.12.1`, resolved commit `ba709ef3c4976c5bde0eea7e997d6a7e31ac1c8d`; affected paths `native/project.yml`, `native/SequoiaBrowser.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`, `native/Sources/Storage/`; owner: Lead (dependency & integration), Storage-Privacy (schema & queries).
+- **Scope:** Runtime library (`GRDB` product attached to `SequoiaBrowser` target only); zero transitive external Swift packages and zero build plugins. Uses Apple's system SQLite with FTS5.
+- **Rights:** MIT License (`Copyright (C) 2015-2025 Gwendal Roué`); upstream `LICENSE` verified in resolved checkout `GRDB.swift/LICENSE`; no source modifications.
+- **Verification:** Selected per `OPEN_SOURCE_STACK_AND_SETUP.md` and Storage Contract B over raw C `sqlite3` wrappers or SwiftData/CoreData (which lack direct SQLite FTS5 control, explicit WAL/FK connection hooks, and deterministic corrupt-DB handling). Verified free local resolution under Xcode 26.3 (`17C529`), macOS 15.6 arm64, Swift 6.2.4 strict concurrency, and App Sandbox; lockfile preserved across `xcodegen generate`; zero runtime network calls.
+- **Maintenance:** GitHub releases `groue/GRDB.swift`; reviewed `2026-12-22`; rollback: revert `native/project.yml`, `Package.resolved`, and `native/Sources/Storage/` to `checkpoint/phase-2` (`a7d4a22`).
+
+| Field | Required evidence |
+| --- | --- |
+| Identity | Phase, purpose, upstream URL, exact tag and resolved commit, affected paths and owner |
+| Scope | Runtime, build, test or data only, plus transitive packages and any build plugins |
+| Rights | License and copyright at that revision, attribution, NOTICE and license file locations, modifications, source or share-alike requirements if applicable |
+| Verification | Alternatives considered, reason chosen, no-cost local path, Mac test results, package footprint and any network access |
+| Maintenance | Update source, review date, upstream changes, regression test and rollback steps |
+
+For blocking data, record the input revision, checksum, conversion command, converter revision, output checksum and license assessment. EasyList's general terms allow a choice of GPL or Creative Commons Attribution-ShareAlike subject to exceptions. Check each list and external inclusion individually. If rights or usage are unclear, keep the data out of the public repository and use the reviewed fallback. Never assume that a public repository or a high star count grants permission.
+
+The repository's owner has not selected a license for their own work. This inventory grants no additional rights. Before public distribution, obtain the owner's selection, review upstream and artwork terms and include actual required license texts. [GitHub licensing guidance](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/licensing-a-repository).

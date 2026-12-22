@@ -1,0 +1,6 @@
+{
+  "name": "Sequoia Browser Lab",
+  "description": "Interactive macOS Sequoia browser UI prototype and SwiftUI design lab for testing tab architectures, logos, materials, and Start Page interactions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

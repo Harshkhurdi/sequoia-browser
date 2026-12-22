@@ -1,0 +1,18 @@
+# Local Xcode build outputs, iconset scratch, test artifacts, and logs
+build/
+DerivedData/
+*.xcresult
+*.log
+.DS_Store
+
+# Signing material and local test/user profiles
+*.p12
+*.cer
+*.mobileprovision
+*.provisionprofile
+Profiles/
+
+# Per-user Xcode workspace state (keep shared project and schemes tracked)
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
