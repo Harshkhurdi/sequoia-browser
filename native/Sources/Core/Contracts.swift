@@ -73,6 +73,7 @@ public protocol BrowserStorageManaging: Sendable {
 
     func initializeStorageIfNeeded() async -> StorageAvailabilityState
     func retryStorageInitialization() async -> StorageAvailabilityState
+    func closeStorage() async throws
 }
 
 public extension BrowserStorageManaging {
@@ -92,6 +93,8 @@ public extension BrowserStorageManaging {
     func retryStorageInitialization() async -> StorageAvailabilityState {
         await availabilityState
     }
+
+    func closeStorage() async throws {}
 
     func updateHistoryTitle(spaceID: UUID, url: String, title: String) async throws {}
 

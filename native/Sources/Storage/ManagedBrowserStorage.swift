@@ -17,6 +17,7 @@ public actor ManagedBrowserStorage: BrowserStorageManaging {
     private var database: BrowserDatabase?
     private var state: StorageAvailabilityState = .initializing
     private var inFlightInitialization: Task<Result<BrowserDatabase, any Error>, Never>?
+    private var isClosed = false
 
     public init(databaseURL: URL, busyTimeoutMs: Int = 5_000) {
         self.databaseURL = databaseURL
@@ -34,6 +35,10 @@ public actor ManagedBrowserStorage: BrowserStorageManaging {
     // MARK: - Lifecycle & Retry (A03 / A30)
 
     public func initializeStorageIfNeeded() async -> StorageAvailabilityState {
+        if isClosed {
+            return state
+        }
+
         switch state {
         case .ready, .recovered:
             if database != nil {
@@ -68,6 +73,15 @@ public actor ManagedBrowserStorage: BrowserStorageManaging {
         let result = await openTask.value
         inFlightInitialization = nil
 
+        // If close() was called while initialization was suspended, immediately close the newly opened DB.
+        if isClosed {
+            if case .success(let openedDB) = result {
+                try? await openedDB.closeStorage()
+            }
+            self.database = nil
+            return state
+        }
+
         switch result {
         case .success(let openedDB):
             self.database = openedDB
@@ -91,28 +105,43 @@ public actor ManagedBrowserStorage: BrowserStorageManaging {
 
     public func retryStorageInitialization() async -> StorageAvailabilityState {
         if let existingTask = inFlightInitialization {
-            _ = await existingTask.value
+            let result = await existingTask.value
             inFlightInitialization = nil
+            if case .success(let openedDB) = result {
+                try? await openedDB.closeStorage()
+            }
         }
 
         if let existingDatabase = database {
-            try? await existingDatabase.close()
             database = nil
+            try? await existingDatabase.closeStorage()
         }
 
+        isClosed = false
         state = .initializing
         return await initializeStorageIfNeeded()
     }
 
+    /// Idempotently closes any open database pool and awaits/closes any in-flight open task (A67/A70).
     public func close() async throws {
+        isClosed = true
+
         if let existingTask = inFlightInitialization {
-            _ = await existingTask.value
+            let result = await existingTask.value
             inFlightInitialization = nil
+            if case .success(let openedDB) = result {
+                try await openedDB.closeStorage()
+            }
         }
+
         if let existingDatabase = database {
-            try await existingDatabase.close()
             database = nil
+            try await existingDatabase.closeStorage()
         }
+    }
+
+    public func closeStorage() async throws {
+        try await close()
     }
 
     // MARK: - BrowserStorageManaging Forwarding
@@ -215,13 +244,16 @@ public actor ManagedBrowserStorage: BrowserStorageManaging {
     // MARK: - Internal Helper
 
     private func requireDatabase() async throws -> BrowserDatabase {
+        if isClosed {
+            throw StorageRuntimeError.unavailable("Browser storage is closed.")
+        }
         if let database {
             return database
         }
         if case .initializing = state {
             _ = await initializeStorageIfNeeded()
         }
-        if let database {
+        if let database, !isClosed {
             return database
         }
         switch state {

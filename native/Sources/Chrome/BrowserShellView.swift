@@ -307,10 +307,16 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
         VStack(spacing: 6) {
             switch engine.storageAvailabilityState {
             case .degradedTemporary(let kind, let reason, let canRetry):
+                let restoreProtectionNote: String = {
+                    if case .failed = engine.sessionRestoreStatus {
+                        return " Your previously saved session on disk is protected and will not be overwritten."
+                    }
+                    return ""
+                }()
                 statusBanner(
                     icon: "externaldrive.badge.exclamationmark",
                     iconColor: Color(hex: isDark ? "#F87171" : "#DC2626"),
-                    message: "Temporary Session Mode (\(storageFailureLabel(kind))): bookmarks, history, favorites, and open tabs are not being saved to disk. \(reason)",
+                    message: "Temporary Session Mode (\(storageFailureLabel(kind))): bookmarks, history, favorites, and open tabs are not being saved to disk.\(restoreProtectionNote) \(reason)",
                     actionTitle: canRetry ? (isRetryingStorage ? "Retrying…" : "Retry Storage") : "OK",
                     isProminent: canRetry
                 ) {
@@ -352,6 +358,29 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                     }
                     .accessibilityIdentifier("sequoia.banner.databaseRecovery")
                 }
+            }
+
+            // A69/A70: Surface session restore failure whenever not already covered by degradedTemporary.
+            if case .failed = engine.sessionRestoreStatus,
+               case .degradedTemporary = engine.storageAvailabilityState
+            {
+                // Already communicated cleanly in the degraded storage banner above.
+            } else if case .failed(_, let restoreReason) = engine.sessionRestoreStatus {
+                statusBanner(
+                    icon: "exclamationmark.arrow.trianglehead.counterclockwise",
+                    iconColor: Color(hex: isDark ? "#F87171" : "#DC2626"),
+                    message: "Previous session restore failed (\(restoreReason)). Your saved session on disk is protected from being overwritten.",
+                    actionTitle: isRetryingStorage ? "Retrying…" : "Retry Restore",
+                    isProminent: true
+                ) {
+                    guard !isRetryingStorage else { return }
+                    isRetryingStorage = true
+                    Task { @MainActor in
+                        await engine.retryStorageInitialization()
+                        isRetryingStorage = false
+                    }
+                }
+                .accessibilityIdentifier("sequoia.banner.sessionRestoreFailed")
             }
 
             if let persistenceError = engine.lastPersistenceError,

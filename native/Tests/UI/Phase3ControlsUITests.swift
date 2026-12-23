@@ -388,6 +388,7 @@ final class Phase3ControlsUITests: XCTestCase {
     }
 
     func testDataClearingScopeDefaultsProtectBookmarksFavoritesAndTabs() {
+        // A65: Default scope clears site data WITHOUT closing open/saved tabs or pins.
         let defaultScope = DataClearingScope()
         XCTAssertTrue(defaultScope.clearHistory)
         XCTAssertTrue(defaultScope.clearSiteData)
@@ -395,11 +396,53 @@ final class Phase3ControlsUITests: XCTestCase {
         XCTAssertFalse(defaultScope.clearBookmarksAndFavorites)
         XCTAssertFalse(defaultScope.clearSavedTabsAndPins)
         XCTAssertFalse(defaultScope.isEmpty)
-        XCTAssertTrue(defaultScope.closesOpenTabs)
+        XCTAssertFalse(defaultScope.closesOpenTabs)
+        XCTAssertTrue(defaultScope.unloadsLiveWebViewsWhilePreservingTabs)
         XCTAssertEqual(
-            defaultScope.selectedCategoryNames,
+            defaultScope.selectedCategoryNames(forAllSpaces: false),
             ["browsing history", "cookies and cached site data", "download records"]
         )
+
+        // A65 & A66: Distinguish Space-local pins vs shared cross-Space pins accurately.
+        let tabsAndPinsScope = DataClearingScope(
+            clearHistory: false,
+            clearSiteData: true,
+            clearDownloads: false,
+            clearBookmarksAndFavorites: false,
+            clearSavedTabsAndPins: true
+        )
+        XCTAssertTrue(tabsAndPinsScope.closesOpenTabs)
+        XCTAssertFalse(tabsAndPinsScope.unloadsLiveWebViewsWhilePreservingTabs)
+        XCTAssertEqual(
+            tabsAndPinsScope.selectedCategoryNames(forAllSpaces: false),
+            ["cookies and cached site data", "open/saved tabs and local pins"]
+        )
+        XCTAssertEqual(
+            tabsAndPinsScope.selectedCategoryNames(forAllSpaces: true),
+            ["cookies and cached site data", "open/saved tabs, local pins, and shared cross-Space pins"]
+        )
+
+        // Confirmation copy accuracy (A65, A66, A71)
+        let singleSpaceDefaultMsg = BrowserSettingsSheetView.buildClearConfirmationMessage(
+            scope: defaultScope,
+            forAllSpaces: false,
+            targetSpaceName: "Engineering",
+            allSpaceNames: ["Engineering", "Design", "Reading"]
+        )
+        XCTAssertTrue(singleSpaceDefaultMsg.contains("ONLY the \"Engineering\" Space"))
+        XCTAssertTrue(singleSpaceDefaultMsg.contains("Other Spaces and shared cross-Space pins remain untouched"))
+        XCTAssertTrue(singleSpaceDefaultMsg.contains("preserving your open/saved tabs and pins"))
+        XCTAssertTrue(singleSpaceDefaultMsg.contains("downloaded files on disk will not be deleted"))
+
+        let allSpacesTabsMsg = BrowserSettingsSheetView.buildClearConfirmationMessage(
+            scope: tabsAndPinsScope,
+            forAllSpaces: true,
+            targetSpaceName: "Engineering",
+            allSpaceNames: ["Engineering", "Design", "Reading"]
+        )
+        XCTAssertTrue(allSpacesTabsMsg.contains("ALL normal Spaces (Engineering, Design, Reading)"))
+        XCTAssertTrue(allSpacesTabsMsg.contains("Shared cross-Space pins across all Spaces will also be deleted"))
+        XCTAssertTrue(allSpacesTabsMsg.contains("closed and replaced with Start Page"))
 
         var historyOnlyScope = DataClearingScope(
             clearHistory: true,
@@ -409,8 +452,19 @@ final class Phase3ControlsUITests: XCTestCase {
             clearSavedTabsAndPins: false
         )
         XCTAssertFalse(historyOnlyScope.closesOpenTabs)
+        XCTAssertFalse(historyOnlyScope.unloadsLiveWebViewsWhilePreservingTabs)
         historyOnlyScope.clearHistory = false
         XCTAssertTrue(historyOnlyScope.isEmpty)
+
+        // Render BrowserSettingsSheetView in Dark & Light modes with updated scope toggles
+        let engine = makeIsolatedTestEngine()
+        for isDark in [true, false] {
+            renderOffscreen(
+                BrowserSettingsSheetView(engine: engine, isDark: isDark, onDismiss: {}),
+                size: CGSize(width: 520, height: 640),
+                isDark: isDark
+            )
+        }
     }
 
     // MARK: - Safe Offscreen NSWindow Rendering Helpers (`isReleasedWhenClosed = false`)

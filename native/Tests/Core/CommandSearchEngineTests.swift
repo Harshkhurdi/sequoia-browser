@@ -416,4 +416,26 @@ final class CommandSearchEngineTests: XCTestCase {
         let avgMs = elapsedMs / 100.0
         XCTAssertLessThan(avgMs, 10.0, "Expected < 10ms average per query over 500 items, observed \(avgMs)ms")
     }
+
+    func testA75ASCIIAndUnicodeDiacriticInsensitiveParity() {
+        // Verify fast ASCII/Latin-1 UTF-8 path and Unicode fallback deliver identical diacritic-insensitive parity.
+        let pairs: [(String, String, Double)] = [
+            ("cafes", "cafés", 100),
+            ("cafés", "cafes", 100),
+            ("naive", "naïve", 100),
+            ("uber", "Über", 100),
+            ("resume", "résumé", 100),
+            ("resume", "Résumé Template", 85),
+            ("cafe", "Paris Café Guide", 75),
+            ("東京", "東京スカイツリー", 85),
+            ("🚀", "Release 🚀 Notes", 75),
+        ]
+        for (query, target, expected) in pairs {
+            XCTAssertEqual(
+                engine.fuzzyScore(query: query, target: target),
+                expected,
+                "Expected exact parity score \(expected) for query '\(query)' against '\(target)'"
+            )
+        }
+    }
 }

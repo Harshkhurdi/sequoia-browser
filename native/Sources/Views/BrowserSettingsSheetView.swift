@@ -14,6 +14,7 @@ public struct BrowserSettingsSheetView: View {
 
     @State private var customTemplateDraft: String = ""
     @State private var clearingScope = DataClearingScope()
+    @State private var pendingClearSpaceTarget: (id: UUID, name: String)?
     @State private var isConfirmingClearSpace = false
     @State private var isConfirmingClearAll = false
     @State private var isClearingData = false
@@ -126,21 +127,35 @@ public struct BrowserSettingsSheetView: View {
             return .handled
         }
         .alert(
-            "Clear \(engine.activeSpace.name) Space Data?",
+            "Clear \(pendingClearSpaceTarget?.name ?? engine.activeSpace.name) Space Data?",
             isPresented: $isConfirmingClearSpace
         ) {
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) {
+                pendingClearSpaceTarget = nil
+            }
             Button("Clear Space Data", role: .destructive) {
                 isClearingData = true
                 let scopeSnapshot = clearingScope
+                let target = pendingClearSpaceTarget
+                pendingClearSpaceTarget = nil
                 Task { @MainActor in
-                    let result = await engine.clearCurrentSpaceData(scope: scopeSnapshot)
+                    let result = await engine.clearCurrentSpaceData(
+                        spaceID: target?.id,
+                        scope: scopeSnapshot
+                    )
                     isClearingData = false
                     lastClearResult = result
                 }
             }
         } message: {
-            Text(clearConfirmationMessage(forAllSpaces: false))
+            Text(
+                Self.buildClearConfirmationMessage(
+                    scope: clearingScope,
+                    forAllSpaces: false,
+                    targetSpaceName: pendingClearSpaceTarget?.name ?? engine.activeSpace.name,
+                    allSpaceNames: engine.spaces.map(\.name)
+                )
+            )
         }
         .alert(
             "Clear All Local Browsing Data?",
@@ -157,7 +172,14 @@ public struct BrowserSettingsSheetView: View {
                 }
             }
         } message: {
-            Text(clearConfirmationMessage(forAllSpaces: true))
+            Text(
+                Self.buildClearConfirmationMessage(
+                    scope: clearingScope,
+                    forAllSpaces: true,
+                    targetSpaceName: engine.activeSpace.name,
+                    allSpaceNames: engine.spaces.map(\.name)
+                )
+            )
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Browser Settings")
@@ -635,11 +657,19 @@ public struct BrowserSettingsSheetView: View {
                     isOn: $clearingScope.clearBookmarksAndFavorites,
                     accessibilityID: "sequoia.settings.scope.bookmarks"
                 )
-                scopeToggleRow(
-                    title: "Open/Saved Tabs & Shared Pins",
-                    isOn: $clearingScope.clearSavedTabsAndPins,
-                    accessibilityID: "sequoia.settings.scope.tabsAndPins"
-                )
+                VStack(alignment: .leading, spacing: 3) {
+                    scopeToggleRow(
+                        title: "Open/Saved Tabs & Local Pins",
+                        isOn: $clearingScope.clearSavedTabsAndPins,
+                        accessibilityID: "sequoia.settings.scope.tabsAndPins"
+                    )
+                    if clearingScope.clearSavedTabsAndPins {
+                        Text("Clear All also removes shared cross-Space pins")
+                            .font(.system(size: 10))
+                            .foregroundStyle(theme.textMuted)
+                            .accessibilityIdentifier("sequoia.settings.scope.tabsAndPinsHint")
+                    }
+                }
             }
             .padding(10)
             .background(radius.innerShape.fill(theme.cardFill.color))
@@ -648,6 +678,9 @@ public struct BrowserSettingsSheetView: View {
             HStack(spacing: 8) {
                 Button {
                     lastClearResult = nil
+                    // A71: Lock the confirmed Space target before presenting the alert so switching
+                    // Spaces while the dialog or async drain is pending can never change the target.
+                    pendingClearSpaceTarget = (id: engine.activeSpaceID, name: engine.activeSpace.name)
                     isConfirmingClearSpace = true
                 } label: {
                     Text("Clear \(engine.activeSpace.name) Data…")
@@ -720,15 +753,34 @@ public struct BrowserSettingsSheetView: View {
         }
     }
 
-    private func clearConfirmationMessage(forAllSpaces: Bool) -> String {
-        let categories = clearingScope.selectedCategoryNames.joined(separator: ", ")
-        let scopeTarget = forAllSpaces
-            ? "across all normal Spaces"
-            : "for the \(engine.activeSpace.name) Space"
-        let tabWarning = clearingScope.closesOpenTabs
-            ? " Open tabs in affected Space(s) will be closed."
-            : ""
-        return "This removes \(categories) \(scopeTarget).\(tabWarning) Your downloaded files on disk will not be deleted."
+    internal static func buildClearConfirmationMessage(
+        scope: DataClearingScope,
+        forAllSpaces: Bool,
+        targetSpaceName: String,
+        allSpaceNames: [String]
+    ) -> String {
+        let categories = scope.selectedCategoryNames(forAllSpaces: forAllSpaces).joined(separator: ", ")
+        var sentences: [String] = []
+
+        if forAllSpaces {
+            let spaceList = allSpaceNames.isEmpty ? "all normal Spaces" : allSpaceNames.joined(separator: ", ")
+            sentences.append("This removes \(categories) across ALL normal Spaces (\(spaceList)).")
+            if scope.clearSavedTabsAndPins {
+                sentences.append("Shared cross-Space pins across all Spaces will also be deleted.")
+            }
+        } else {
+            sentences.append("This removes \(categories) for ONLY the \"\(targetSpaceName)\" Space.")
+            sentences.append("Other Spaces and shared cross-Space pins remain untouched.")
+        }
+
+        if scope.closesOpenTabs {
+            sentences.append("Open and saved tabs in the target Space(s) will be closed and replaced with Start Page.")
+        } else if scope.unloadsLiveWebViewsWhilePreservingTabs {
+            sentences.append("Live web views will be unloaded to clear site data while preserving your open/saved tabs and pins (tabs reload cleanly when revisited).")
+        }
+
+        sentences.append("Your downloaded files on disk will not be deleted.")
+        return sentences.joined(separator: " ")
     }
 
     private func clearOutcomeColor(for outcome: DataClearingOutcome) -> Color {

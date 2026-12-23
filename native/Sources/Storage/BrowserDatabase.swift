@@ -58,6 +58,7 @@ public actor BrowserDatabase: BrowserStorageManaging {
     public let recoveryNotice: DatabaseRecoveryNotice?
 
     private let dbPool: DatabasePool
+    private var isClosed = false
 
     // MARK: - Default Path Resolution
 
@@ -1035,6 +1036,42 @@ public actor BrowserDatabase: BrowserStorageManaging {
                 """,
                 arguments: [resolvedActiveSpaceID.uuidString]
             )
+
+            // 6. A77: Prune any stale empty spaces not in an explicit snapshot (e.g. default
+            // production seed rows left unused when hosted tests save disposable Space UUIDs).
+            if !snapshot.spaces.isEmpty {
+                let persistedSpaceIDStrings = Set(persistedSpaceIDs.map(\.uuidString))
+                let existingSpaceIDs = try String.fetchAll(db, sql: "SELECT id FROM spaces")
+                for existingID in existingSpaceIDs where !persistedSpaceIDStrings.contains(existingID) {
+                    let hasSavedTabs = (try Int.fetchOne(
+                        db,
+                        sql: "SELECT 1 FROM saved_tabs WHERE spaceId = ? LIMIT 1",
+                        arguments: [existingID]
+                    )) != nil
+                    let hasBookmarks = (try Int.fetchOne(
+                        db,
+                        sql: "SELECT 1 FROM bookmarks WHERE spaceId = ? LIMIT 1",
+                        arguments: [existingID]
+                    )) != nil
+                    let hasHistory = (try Int.fetchOne(
+                        db,
+                        sql: "SELECT 1 FROM history_entries WHERE spaceId = ? LIMIT 1",
+                        arguments: [existingID]
+                    )) != nil
+                    let hasDownloads = (try Int.fetchOne(
+                        db,
+                        sql: "SELECT 1 FROM downloads WHERE spaceId = ? LIMIT 1",
+                        arguments: [existingID]
+                    )) != nil
+
+                    if !hasSavedTabs && !hasBookmarks && !hasHistory && !hasDownloads {
+                        try db.execute(
+                            sql: "DELETE FROM spaces WHERE id = ?",
+                            arguments: [existingID]
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -1702,8 +1739,15 @@ public actor BrowserDatabase: BrowserStorageManaging {
         try await dbPool.write(updates)
     }
 
+    /// Idempotently closes all writer and reader SQLite connections in the GRDB pool (A67).
     public func close() throws {
+        guard !isClosed else { return }
         try dbPool.close()
+        isClosed = true
+    }
+
+    public func closeStorage() async throws {
+        try close()
     }
 
     // MARK: - Internal Helpers

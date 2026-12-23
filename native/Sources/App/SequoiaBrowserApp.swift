@@ -1,23 +1,45 @@
 import AppKit
+import os
 import SwiftUI
 import WebKit
+
+private enum SequoiaLifecycleSignpost {
+    static let log = OSLog(subsystem: "local.sequoia.browser", category: "Lifecycle")
+    static let signposter = OSSignposter(logHandle: log)
+}
 
 @MainActor
 private final class SequoiaAppLifecycleDelegate: NSObject, NSApplicationDelegate {
     weak var engine: BrowserEngine?
     var isRunningTests = false
-    private var isFlushingTermination = false
+    private var terminationCoordinator: AppTerminationCoordinator?
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !isRunningTests, let engine, !isFlushingTermination else {
+        guard !isRunningTests, let engine else {
             return .terminateNow
         }
-        isFlushingTermination = true
-        Task { @MainActor in
-            await engine.flushPendingPersistenceWrites()
-            sender.reply(toApplicationShouldTerminate: true)
+
+        let coordinator: AppTerminationCoordinator
+        if let existing = terminationCoordinator {
+            coordinator = existing
+        } else {
+            coordinator = AppTerminationCoordinator(
+                flushOperation: { [weak engine] timeout in
+                    guard let engine else {
+                        return TerminationFlushReport(outcome: .succeeded)
+                    }
+                    return await engine.prepareForTermination(timeoutSeconds: timeout)
+                },
+                closeOperation: { [weak engine] in
+                    await engine?.closeStorageForTermination()
+                }
+            )
+            terminationCoordinator = coordinator
         }
-        return .terminateLater
+
+        return coordinator.handleApplicationShouldTerminate { shouldTerminate in
+            sender.reply(toApplicationShouldTerminate: shouldTerminate)
+        }
     }
 }
 
@@ -39,6 +61,7 @@ struct SequoiaBrowserApp: App {
     private let preferencesStore: PreferencesStore?
 
     init() {
+        let initInterval = SequoiaLifecycleSignpost.signposter.beginInterval("AppInit")
         let detected = RuntimeEnvironment.detect()
         self.runtime = detected
         self.windowState = ShellWindowState.initial(for: detected)
@@ -66,6 +89,7 @@ struct SequoiaBrowserApp: App {
             }
             _engine = State(initialValue: createdEngine)
         }
+        SequoiaLifecycleSignpost.signposter.endInterval("AppInit", initInterval)
     }
 
     var body: some Scene {
@@ -81,13 +105,20 @@ struct SequoiaBrowserApp: App {
                 isBookmarksPresented: $isBookmarksPresented,
                 addressFocusRequestID: addressFocusRequestID
             )
+            .onAppear {
+                if !runtime.isRunningTests {
+                    SequoiaLifecycleSignpost.signposter.emitEvent("FirstWindowAppear")
+                }
+            }
             .task {
                 appDelegate.isRunningTests = runtime.isRunningTests
                 appDelegate.engine = engine
                 guard !runtime.isRunningTests else { return }
-                // A21 & A30: Idempotent one-shot async startup bootstrap & restore
+                let bootInterval = SequoiaLifecycleSignpost.signposter.beginInterval("StorageBootstrap")
+                // A21, A30 & A70: Idempotent one-shot async startup bootstrap & restore
                 // (reopening a closed window never overwrites active live tabs).
                 await engine.bootstrapStorageAndRestoreSession()
+                SequoiaLifecycleSignpost.signposter.endInterval("StorageBootstrap", bootInterval)
             }
         }
         .windowStyle(.hiddenTitleBar)

@@ -41,6 +41,8 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
     private var shellHostingView: NSHostingView<Phase31ShellTestHostView>?
     private var shellHostState: Phase31ShellHostState?
     private var activeEngines: [BrowserEngine] = []
+    private var trackedDatabases: [BrowserDatabase] = []
+    private var trackedManagedStorages: [ManagedBrowserStorage] = []
     private var disposableSpaceIDs: [UUID] = []
     private var temporaryDirectories: [URL] = []
     private var isolatedPrefStores: [PreferencesStore] = []
@@ -50,6 +52,8 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
         fixtures = try await FixtureEnvironment.resolve()
         try await fixtures.resetAll()
         activeEngines = []
+        trackedDatabases = []
+        trackedManagedStorages = []
         disposableSpaceIDs = []
         temporaryDirectories = []
         isolatedPrefStores = []
@@ -70,21 +74,8 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        // Step 1: Detach hosted window views and close test window.
         containerView?.detachIfCurrentlyHosting()
-
-        let enginesToTeardown = activeEngines
-        activeEngines.removeAll()
-
-        for engine in enginesToTeardown {
-            let openIDs = engine.tabs.map(\.id)
-            for tabID in openIDs {
-                engine.registry.removeWebView(for: tabID)
-            }
-            for spaceID in disposableSpaceIDs {
-                await engine.clearWebsiteData(for: .space(spaceID))
-            }
-        }
-
         testWindow?.contentView = nil
         testWindow?.close()
         testWindow = nil
@@ -92,20 +83,49 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
         shellHostingView = nil
         shellHostState = nil
 
-        await drainMainRunLoop(milliseconds: 60)
+        // Step 2: Drain pending persistence, tear down WebViews, close engine storage,
+        // and remove tracked persistent stores.
+        var enginesToTeardown = activeEngines
+        activeEngines.removeAll()
         for engine in enginesToTeardown {
+            for spaceID in disposableSpaceIDs {
+                await engine.clearWebsiteData(for: .space(spaceID))
+            }
+            await engine.shutdownAndCloseStorage()
             await engine.registry.removeAllTrackedPersistentStores()
         }
+
+        // Step 3: Remove any remaining disposable WKWebsiteDataStore identifiers.
+        await drainMainRunLoop(milliseconds: 50)
         for spaceID in disposableSpaceIDs {
             try? await WKWebsiteDataStore.remove(forIdentifier: spaceID)
         }
         disposableSpaceIDs.removeAll()
 
+        // Step 4: Explicitly close every tracked ManagedBrowserStorage and BrowserDatabase.
+        let managedToClose = trackedManagedStorages
+        trackedManagedStorages.removeAll()
+        for managed in managedToClose {
+            try? await managed.closeStorage()
+        }
+
+        let databasesToClose = trackedDatabases
+        trackedDatabases.removeAll()
+        for db in databasesToClose {
+            try? await db.closeStorage()
+        }
+
+        // Step 5: Release strong references and remove isolated preference files.
+        enginesToTeardown.removeAll()
         for prefs in isolatedPrefStores {
             prefs.removeIsolatedSuite()
         }
         isolatedPrefStores.removeAll()
 
+        // Step 6: Drain RunLoop so ARC/SQLite vnodes release completely.
+        await drainMainRunLoop(milliseconds: 50)
+
+        // Step 7: Only after all SQLite pools are closed & released, delete temp directories.
         for dir in temporaryDirectories {
             try? FileManager.default.removeItem(at: dir)
         }
@@ -147,7 +167,7 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
     func testA42OAuthPopupLifecycleScenarios() async throws {
         let tempRoot = try makeTempDirectory(prefix: "p31-a42")
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
-        let db = try BrowserDatabase(databaseURL: dbURL)
+        let db = try makeTrackedDatabase(at: dbURL)
         let spaces = BrowserSpace.makeDisposableTestSeeds()
         let spaceID = spaces[0].id
         let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: spaceID, storage: db)
@@ -374,7 +394,7 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
     func testA43A44AuthCookiePersistenceRedirectsAndNoPostReplay() async throws {
         let tempRoot = try makeTempDirectory(prefix: "p31-a43-a44")
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
-        let db = try BrowserDatabase(databaseURL: dbURL)
+        let db = try makeTrackedDatabase(at: dbURL)
 
         let testRuntime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let prefs = PreferencesStore(runtime: testRuntime)
@@ -488,20 +508,19 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
         engine.closeActivePrivateSession()
         await drainMainRunLoop(milliseconds: 100)
 
-        // 7. Simulated relaunch: tear down WebViewRegistry & BrowserEngine, instantiate brand-new ones with SAME Engineering UUID.
-        await engine.flushPendingPersistenceWrites()
-        await engine.persistSessionNow()
-        for tab in engine.tabs {
-            engine.registry.removeWebView(for: tab.id)
-        }
+        // 7. Simulated relaunch: cleanly shut down engine + DB pool, instantiate brand-new ones with SAME Engineering UUID.
         window.contentView = nil
         window.close()
         self.testWindow = nil
         self.shellHostingView = nil
         self.shellHostState = nil
-        await drainMainRunLoop(milliseconds: 150)
+        await engine.persistSessionNow()
+        await engine.shutdownAndCloseStorage()
+        try? await db.closeStorage()
+        await drainMainRunLoop(milliseconds: 100)
 
-        let relaunched = makeDisposableEngine(spaces: spaces, activeSpaceID: engID, storage: db)
+        let relaunchedDB = try makeTrackedDatabase(at: dbURL)
+        let relaunched = makeDisposableEngine(spaces: spaces, activeSpaceID: engID, storage: relaunchedDB)
         let container = WebViewContainerView(frame: NSRect(x: 0, y: 0, width: 1024, height: 768))
         let relaunchWindow = NSWindow(
             contentRect: NSRect(x: -2400, y: -2400, width: 1024, height: 768),
@@ -561,7 +580,7 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
     func testA45AuthSecretCallbackCanariesNeverPersist() async throws {
         let tempRoot = try makeTempDirectory(prefix: "p31-a45")
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
-        let db = try BrowserDatabase(databaseURL: dbURL)
+        let db = try makeTrackedDatabase(at: dbURL)
         let spaces = BrowserSpace.makeDisposableTestSeeds()
         let spaceID = spaces[0].id
         let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: spaceID, storage: db)
@@ -772,7 +791,7 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
     func testA32TenThousandHistoryOneThousandBookmarksSearchBenchmark() async throws {
         let tempRoot = try makeTempDirectory(prefix: "p31-a32-bench")
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
-        let db = try BrowserDatabase(databaseURL: dbURL)
+        let db = try makeTrackedDatabase(at: dbURL)
 
         let spaces = BrowserSpace.makeDisposableTestSeeds()
         let spaceID = spaces[0].id
@@ -928,13 +947,16 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
             settlePresentedFrame(in: host, window: window)
         }
 
-        // Measure 50 resident-tab switches: capture both pure select+attach+layout settlement
-        // AND full CoreAnimation presented-frame sync transparently on the same switches.
+        // Measure 50 resident-tab switches (A74): separate application/AppKit/CA commit work
+        // (single layoutIfNeeded + displayIfNeeded + CATransaction.flush, zero double-VSync stall)
+        // from the main-runloop VSync presentation boundary cleanly and honestly.
         let clock = ContinuousClock()
         var selectLayoutSamplesMs: [Double] = []
-        var presentedSamplesMs: [Double] = []
+        var commitDisplaySamplesMs: [Double] = []
+        var vsyncPresentedSamplesMs: [Double] = []
         selectLayoutSamplesMs.reserveCapacity(50)
-        presentedSamplesMs.reserveCapacity(50)
+        commitDisplaySamplesMs.reserveCapacity(50)
+        vsyncPresentedSamplesMs.reserveCapacity(50)
 
         for i in 0..<50 {
             let targetID = tabIDs[(i + 1) % tabIDs.count]
@@ -948,13 +970,11 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
 
                 window.displayIfNeeded()
                 CATransaction.flush()
-                _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.002))
-                window.layoutIfNeeded()
-                host.layoutSubtreeIfNeeded()
-                window.displayIfNeeded()
-                CATransaction.flush()
+                commitDisplaySamplesMs.append(Self.durationMilliseconds(start.duration(to: clock.now)))
+
+                _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.001))
             }
-            presentedSamplesMs.append(Self.durationMilliseconds(start.duration(to: clock.now)))
+            vsyncPresentedSamplesMs.append(Self.durationMilliseconds(start.duration(to: clock.now)))
         }
 
         // Verify zero evicted reloads across all 6 resident tabs.
@@ -963,20 +983,29 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
         }
 
         let sortedSelectLayout = selectLayoutSamplesMs.sorted()
-        let sortedPresented = presentedSamplesMs.sorted()
+        let sortedCommitDisplay = commitDisplaySamplesMs.sorted()
+        let sortedVsync = vsyncPresentedSamplesMs.sorted()
         print(
             String(
-                format: "BENCHMARK_TAB_SWITCH_50 count=%d select_layout_median_ms=%.2f select_layout_p95_ms=%.2f presented_median_ms=%.2f presented_p95_ms=%.2f",
-                sortedPresented.count,
+                format: "BENCHMARK_TAB_SWITCH_50 count=%d select_layout_median_ms=%.2f select_layout_p95_ms=%.2f commit_display_median_ms=%.2f commit_display_p95_ms=%.2f vsync_presented_median_ms=%.2f vsync_presented_p95_ms=%.2f",
+                sortedCommitDisplay.count,
                 Self.percentile(0.50, sortedValues: sortedSelectLayout),
                 Self.percentile(0.95, sortedValues: sortedSelectLayout),
-                Self.percentile(0.50, sortedValues: sortedPresented),
-                Self.percentile(0.95, sortedValues: sortedPresented)
+                Self.percentile(0.50, sortedValues: sortedCommitDisplay),
+                Self.percentile(0.95, sortedValues: sortedCommitDisplay),
+                Self.percentile(0.50, sortedValues: sortedVsync),
+                Self.percentile(0.95, sortedValues: sortedVsync)
             )
         )
     }
 
     // MARK: - Helpers
+
+    private func makeTrackedDatabase(at url: URL) throws -> BrowserDatabase {
+        let db = try BrowserDatabase(databaseURL: url)
+        trackedDatabases.append(db)
+        return db
+    }
 
     private func makeTempDirectory(prefix: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory

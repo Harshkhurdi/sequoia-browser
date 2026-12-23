@@ -1088,18 +1088,95 @@ public struct DataClearingScope: Sendable, Equatable {
         !clearHistory && !clearSiteData && !clearDownloads && !clearBookmarksAndFavorites && !clearSavedTabsAndPins
     }
 
+    /// True ONLY when the user explicitly opted to remove open/saved tabs and pins (A65).
+    /// Clearing cookies & site data alone unloads live WebViews while preserving saved tabs and pins.
     public var closesOpenTabs: Bool {
-        clearSiteData || clearSavedTabsAndPins
+        clearSavedTabsAndPins
+    }
+
+    /// True when site-data clearing will tear down live WebViews and retain tabs as lazy destinations (A65).
+    public var unloadsLiveWebViewsWhilePreservingTabs: Bool {
+        clearSiteData && !clearSavedTabsAndPins
     }
 
     public var selectedCategoryNames: [String] {
+        selectedCategoryNames(forAllSpaces: true)
+    }
+
+    public func selectedCategoryNames(forAllSpaces: Bool) -> [String] {
         var names: [String] = []
         if clearHistory { names.append("browsing history") }
         if clearSiteData { names.append("cookies and cached site data") }
         if clearDownloads { names.append("download records") }
         if clearBookmarksAndFavorites { names.append("bookmarks and Start Page favorites") }
-        if clearSavedTabsAndPins { names.append("saved tabs and shared pins") }
+        if clearSavedTabsAndPins {
+            names.append(
+                forAllSpaces
+                    ? "open/saved tabs, local pins, and shared cross-Space pins"
+                    : "open/saved tabs and local pins"
+            )
+        }
         return names
+    }
+}
+
+public enum SessionRestoreStatus: Sendable, Equatable {
+    case notStarted
+    case inProgress
+    case restored
+    case emptyInitial
+    case failed(kind: DatabaseFailureKind, reason: String)
+
+    public var allowsSessionOverwrite: Bool {
+        switch self {
+        case .restored, .emptyInitial:
+            return true
+        case .notStarted, .inProgress, .failed:
+            return false
+        }
+    }
+}
+
+public enum PersistenceWriteCategory: String, Sendable, Equatable, Hashable {
+    case history
+    case bookmarksAndFavorites
+    case downloads
+    case sessionSnapshot
+}
+
+public enum TerminationFlushOutcome: Sendable, Equatable {
+    case succeeded
+    case failed(reasons: [String])
+    case timedOut(pendingCount: Int)
+    case degradedStorage(reason: String)
+
+    public var isSuccess: Bool {
+        if case .succeeded = self { return true }
+        return false
+    }
+}
+
+public struct TerminationFlushReport: Sendable, Equatable {
+    public let outcome: TerminationFlushOutcome
+    public let pendingOperationsRemaining: Int
+
+    public init(outcome: TerminationFlushOutcome, pendingOperationsRemaining: Int = 0) {
+        self.outcome = outcome
+        self.pendingOperationsRemaining = pendingOperationsRemaining
+    }
+
+    public var userFacingMessage: String {
+        switch outcome {
+        case .succeeded:
+            return "All browsing data saved."
+        case .failed(let reasons):
+            let detail = reasons.first ?? "A storage write failed."
+            return "Sequoia Browser could not finish saving your browsing data (\(detail))."
+        case .timedOut(let count):
+            return "Saving browsing data timed out with \(count) pending operation(s)."
+        case .degradedStorage(let reason):
+            return "Persistent storage is currently unavailable (\(reason)). Changes from this session are not saved to disk."
+        }
     }
 }
 

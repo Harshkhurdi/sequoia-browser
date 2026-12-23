@@ -18,6 +18,16 @@ private actor RecordingPhase3Storage: BrowserStorageManaging {
     var clearSpaceCalls: [(spaceID: UUID, scope: DataClearingScope)] = []
     var clearAllCalls: [DataClearingScope] = []
     var failNextClearError: Error?
+    var failLoadSessionError: Error?
+    var failSaveSessionError: Error?
+    var failListBookmarksError: Error?
+    var failBookmarkWriteError: Error?
+    var delayLoadSessionNanoseconds: UInt64 = 0
+    var delaySaveSessionNanoseconds: UInt64 = 0
+    var delayClearSpaceNanoseconds: UInt64 = 0
+    var delayBookmarkWriteNanoseconds: UInt64 = 0
+    var closeStorageCallCount = 0
+    var saveSessionCallCount = 0
 
     var recoveryNotice: DatabaseRecoveryNotice? { storedRecoveryNotice }
     var availabilityState: StorageAvailabilityState { storedAvailabilityState }
@@ -37,12 +47,44 @@ private actor RecordingPhase3Storage: BrowserStorageManaging {
         failNextClearError = error
     }
 
+    func setFailLoadSessionError(_ error: Error?) {
+        failLoadSessionError = error
+    }
+
+    func setFailSaveSessionError(_ error: Error?) {
+        failSaveSessionError = error
+    }
+
+    func setFailListBookmarksError(_ error: Error?) {
+        failListBookmarksError = error
+    }
+
+    func setFailBookmarkWriteError(_ error: Error?) {
+        failBookmarkWriteError = error
+    }
+
+    func setDelays(
+        loadSessionNs: UInt64 = 0,
+        saveSessionNs: UInt64 = 0,
+        clearSpaceNs: UInt64 = 0,
+        bookmarkWriteNs: UInt64 = 0
+    ) {
+        delayLoadSessionNanoseconds = loadSessionNs
+        delaySaveSessionNanoseconds = saveSessionNs
+        delayClearSpaceNanoseconds = clearSpaceNs
+        delayBookmarkWriteNanoseconds = bookmarkWriteNs
+    }
+
     func setInitialBookmarks(_ items: [BookmarkRecord]) {
         bookmarks = items
     }
 
     func setInitialDownloads(_ items: [DownloadRecord]) {
         downloads = items
+    }
+
+    func setInitialSnapshot(_ snapshot: SessionSnapshot?) {
+        savedSnapshot = snapshot
     }
 
     func initializeStorageIfNeeded() async -> StorageAvailabilityState {
@@ -53,11 +95,28 @@ private actor RecordingPhase3Storage: BrowserStorageManaging {
         storedAvailabilityState
     }
 
+    func closeStorage() async throws {
+        closeStorageCallCount += 1
+    }
+
     func loadSessionSnapshot() async throws -> SessionSnapshot? {
-        savedSnapshot
+        if delayLoadSessionNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: delayLoadSessionNanoseconds)
+        }
+        if let err = failLoadSessionError {
+            throw err
+        }
+        return savedSnapshot
     }
 
     func saveSessionSnapshot(_ snapshot: SessionSnapshot) async throws {
+        if delaySaveSessionNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: delaySaveSessionNanoseconds)
+        }
+        if let err = failSaveSessionError {
+            throw err
+        }
+        saveSessionCallCount += 1
         savedSnapshot = snapshot
     }
 
@@ -100,6 +159,12 @@ private actor RecordingPhase3Storage: BrowserStorageManaging {
     }
 
     func upsertBookmark(_ bookmark: BookmarkRecord) async throws -> BookmarkRecord {
+        if delayBookmarkWriteNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: delayBookmarkWriteNanoseconds)
+        }
+        if let err = failBookmarkWriteError {
+            throw err
+        }
         var copy = bookmark
         if copy.id == nil {
             copy.id = Int64(bookmarks.count + 1)
@@ -118,7 +183,10 @@ private actor RecordingPhase3Storage: BrowserStorageManaging {
     }
 
     func listBookmarks(spaceID: UUID) async throws -> [BookmarkRecord] {
-        bookmarks.filter { $0.spaceID == spaceID }
+        if let err = failListBookmarksError {
+            throw err
+        }
+        return bookmarks.filter { $0.spaceID == spaceID }
     }
 
     func listStartFavorites(spaceID: UUID) async throws -> [BookmarkRecord] {
@@ -162,6 +230,9 @@ private actor RecordingPhase3Storage: BrowserStorageManaging {
     }
 
     func clearSpaceData(spaceID: UUID, scope: DataClearingScope) async throws {
+        if delayClearSpaceNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: delayClearSpaceNanoseconds)
+        }
         clearSpaceCalls.append((spaceID, scope))
         if let err = failNextClearError {
             failNextClearError = nil
@@ -231,8 +302,14 @@ private struct StubFileUploadChooser: FileUploadChoosing, Sendable {
 @MainActor
 final class Phase3WebKitFeaturesTests: XCTestCase {
     private var registriesToCleanup: [WebViewRegistry] = []
+    private var enginesToShutdown: [BrowserEngine] = []
 
     override func tearDown() async throws {
+        let engines = enginesToShutdown
+        enginesToShutdown.removeAll()
+        for engine in engines {
+            await engine.shutdownAndCloseStorage()
+        }
         let registries = registriesToCleanup
         registriesToCleanup.removeAll()
         for registry in registries {
@@ -247,6 +324,12 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
         let registry = WebViewRegistry(runtime: runtime)
         registriesToCleanup.append(registry)
         return registry
+    }
+
+    @discardableResult
+    private func track(_ engine: BrowserEngine) -> BrowserEngine {
+        enginesToShutdown.append(engine)
+        return engine
     }
 
     func testDownloadFilenameSanitizerStripsUnsafeComponentsAndResolvesCollisions() throws {
@@ -960,5 +1043,461 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
             )
         )
         XCTAssertEqual(engine.lastRejectionNotice, .credentialsNotAllowed)
+    }
+
+    func testA65SiteDataClearPreservesSavedTabsPinsSelectionAsLazyAndStripsAuthSecrets() async {
+        let storage = RecordingPhase3Storage()
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engSpace = spaces[0].id
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: registry,
+                storage: storage
+            )
+        )
+
+        let pinnedTab = engine.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "http://127.0.0.1:1/pinned")!,
+            title: "Pinned App"
+        )
+        engine.togglePin(tabID: pinnedTab.id)
+
+        let sharedTab = engine.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "http://127.0.0.1:1/shared")!,
+            title: "Shared Pin"
+        )
+        engine.sharePinAcrossSpaces(tabID: sharedTab.id)
+        let expectedGlobalPinID = engine.globalPins.first?.id
+
+        let normalTab = engine.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "http://127.0.0.1:1/article")!,
+            title: "Article"
+        )
+        let authSecretTab = engine.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "https://example.org/oauth/callback?code=secret999")!,
+            title: "OAuth Callback"
+        )
+        engine.selectTab(id: normalTab.id)
+
+        let eligibleTabIDsBefore = engine.tabStore.tabs(inSpace: engSpace)
+            .filter { $0.id != authSecretTab.id }
+            .map(\.id)
+        XCTAssertGreaterThan(registry.liveWebViewCount, 0)
+
+        let result = await engine.clearCurrentSpaceData(
+            scope: DataClearingScope(
+                clearHistory: false,
+                clearSiteData: true,
+                clearDownloads: false,
+                clearBookmarksAndFavorites: false,
+                clearSavedTabsAndPins: false
+            )
+        )
+
+        XCTAssertEqual(result.outcome, .completeSuccess)
+        XCTAssertEqual(registry.liveWebViewCount, 0, "Site-data clear must unload all live WebViews without immediate reload")
+        XCTAssertEqual(
+            engine.tabStore.tabs(inSpace: engSpace).map(\.id),
+            eligibleTabIDsBefore,
+            "Exact eligible tab UUIDs and order must be preserved while unsafe auth-secret tab is dropped"
+        )
+        XCTAssertEqual(engine.activeTabID, normalTab.id, "Selected tab must be preserved")
+        XCTAssertEqual(engine.tabStore.tab(withID: pinnedTab.id)?.isPinned, true)
+        XCTAssertEqual(engine.tabStore.tab(withID: sharedTab.id)?.pinID, expectedGlobalPinID)
+        XCTAssertEqual(engine.tabStore.tab(withID: normalTab.id)?.isPendingLazyLoad, true)
+        XCTAssertEqual(engine.tabStore.tab(withID: pinnedTab.id)?.isPendingLazyLoad, true)
+        // Unsafe auth-secret tab is dropped cleanly without leaving an extra Start Page or leaking to closed tabs.
+        XCTAssertNil(engine.tabStore.tab(withID: authSecretTab.id))
+        XCTAssertTrue(engine.tabStore.closedTabs(inSpace: engSpace).isEmpty)
+    }
+
+    func testA66SingleSpaceClearWithSavedTabsNeverDeletesGlobalPinsOrOtherSpaces() async {
+        let storage = RecordingPhase3Storage()
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engSpace = spaces[0].id
+        let designSpace = spaces[1].id
+        let readingSpace = spaces[2].id
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: registry,
+                storage: storage
+            )
+        )
+
+        let shared = engine.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "http://127.0.0.1:1/shared-docs")!,
+            title: "Shared Docs"
+        )
+        engine.sharePinAcrossSpaces(tabID: shared.id)
+        let globalPin = try! XCTUnwrap(engine.globalPins.first)
+
+        let designTab = engine.openNewTab(
+            in: .space(designSpace),
+            url: URL(string: "http://127.0.0.1:1/design-board")!,
+            title: "Design Board"
+        )
+        let readingTab = engine.openNewTab(
+            in: .space(readingSpace),
+            url: URL(string: "http://127.0.0.1:1/reading-essay")!,
+            title: "Essay"
+        )
+
+        engine.selectSpace(id: engSpace)
+        let result = await engine.clearCurrentSpaceData(
+            spaceID: engSpace,
+            scope: DataClearingScope(
+                clearHistory: true,
+                clearSiteData: true,
+                clearDownloads: true,
+                clearBookmarksAndFavorites: false,
+                clearSavedTabsAndPins: true
+            )
+        )
+
+        XCTAssertEqual(result.outcome, .completeSuccess)
+        XCTAssertEqual(engine.globalPins, [globalPin], "Single-Space clear must NEVER delete globalPins")
+        XCTAssertNotNil(engine.tabStore.tab(withID: designTab.id))
+        XCTAssertNotNil(engine.tabStore.tab(withID: readingTab.id))
+        XCTAssertTrue(engine.tabStore.tabs(inSpace: designSpace).contains(where: { $0.pinID == globalPin.id }))
+        XCTAssertTrue(engine.tabStore.tabs(inSpace: readingSpace).contains(where: { $0.pinID == globalPin.id }))
+        XCTAssertEqual(engine.tabStore.tabs(inSpace: engSpace).count, 1)
+        XCTAssertTrue(engine.tabStore.tabs(inSpace: engSpace).first?.isStartPage == true)
+    }
+
+    func testA68ScopedWriteInvalidationPreservesUnrelatedSpaceAndCategoryWrites() async throws {
+        let storage = RecordingPhase3Storage()
+        await storage.setDelays(bookmarkWriteNs: 40_000_000)
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engSpace = spaces[0].id
+        let designSpace = spaces[1].id
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: registry,
+                storage: storage
+            )
+        )
+
+        // Queue a bookmark + favorite write in Engineering, then immediately clear Design (or Engineering history only).
+        _ = engine.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "http://127.0.0.1:1/eng-bookmark")!,
+            title: "Eng Bookmark"
+        )
+        engine.toggleBookmarkForCurrentTab()
+        engine.updateFavoriteSlot(spaceID: engSpace, slotIndex: 0, title: "Eng Fav", url: "http://127.0.0.1:1/eng-fav")
+
+        // Clearing Engineering history ONLY + clearing Design everything must NOT invalidate Engineering bookmark/favorite writes!
+        _ = await engine.clearCurrentSpaceData(
+            spaceID: engSpace,
+            scope: DataClearingScope(
+                clearHistory: true,
+                clearSiteData: false,
+                clearDownloads: false,
+                clearBookmarksAndFavorites: false,
+                clearSavedTabsAndPins: false
+            )
+        )
+        _ = await engine.clearCurrentSpaceData(
+            spaceID: designSpace,
+            scope: DataClearingScope(
+                clearHistory: true,
+                clearSiteData: true,
+                clearDownloads: true,
+                clearBookmarksAndFavorites: true,
+                clearSavedTabsAndPins: true
+            )
+        )
+
+        let engBookmarks = try await storage.listBookmarks(spaceID: engSpace)
+        let engFavorites = try await storage.listStartFavorites(spaceID: engSpace)
+        XCTAssertEqual(engBookmarks.count, 1, "Engineering bookmark write must survive Design/history clearing")
+        XCTAssertEqual(engFavorites.count, 1, "Engineering favorite write must survive Design/history clearing")
+    }
+
+    func testA69FailedSessionReadSetsFailedStatusAndBlocksSessionOverwrites() async {
+        let storage = RecordingPhase3Storage()
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let savedTab = SavedTabRecord(
+            id: UUID(),
+            spaceID: spaces[0].id,
+            title: "Precious Saved Tab",
+            url: "http://127.0.0.1:1/precious",
+            sortOrder: 0
+        )
+        let existingSnapshot = SessionSnapshot(
+            spaces: spaces,
+            globalPins: [],
+            savedTabs: [savedTab],
+            selectedTabBySpace: [spaces[0].id: savedTab.id],
+            activeSpaceID: spaces[0].id
+        )
+        await storage.setInitialSnapshot(existingSnapshot)
+        await storage.setFailLoadSessionError(StorageRuntimeError.unavailable("database is locked"))
+
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: registry,
+                storage: storage,
+                initialStorageState: .initializing
+            )
+        )
+
+        await engine.bootstrapStorageAndRestoreSession()
+
+        if case .failed = engine.sessionRestoreStatus {
+            XCTAssertFalse(engine.sessionRestoreStatus.allowsSessionOverwrite)
+        } else {
+            XCTFail("Expected `.failed` sessionRestoreStatus, got \(engine.sessionRestoreStatus)")
+        }
+        if case .degradedTemporary = engine.storageAvailabilityState {
+            XCTAssertFalse(engine.storageAvailabilityState.isPersistent)
+        } else {
+            XCTFail("Expected `.degradedTemporary` storageAvailabilityState")
+        }
+
+        // Attempting to persist now MUST NOT overwrite the unread saved snapshot on disk!
+        _ = engine.openNewTab(url: URL(string: "http://127.0.0.1:1/temp-tab")!)
+        await engine.persistSessionNow()
+        let saveCount = await storage.saveSessionCallCount
+        let storedSnapshot = await storage.savedSnapshot
+        XCTAssertEqual(saveCount, 0, "Failed session restore must strictly block session overwrites")
+        XCTAssertEqual(storedSnapshot, existingSnapshot)
+    }
+
+    func testA70PreRestoreActivityAndPrivateTabsSurviveDelayedBootstrapAndRetry() async {
+        let storage = RecordingPhase3Storage()
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engSpace = spaces[0].id
+        let designSpace = spaces[1].id
+        let restoredSavedTab = SavedTabRecord(
+            id: UUID(),
+            spaceID: engSpace,
+            title: "Restored Tab",
+            url: "http://127.0.0.1:1/restored",
+            sortOrder: 0
+        )
+        await storage.setInitialSnapshot(
+            SessionSnapshot(
+                spaces: spaces,
+                globalPins: [],
+                savedTabs: [restoredSavedTab],
+                selectedTabBySpace: [engSpace: restoredSavedTab.id],
+                activeSpaceID: engSpace
+            )
+        )
+        await storage.setDelays(loadSessionNs: 60_000_000)
+
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: registry,
+                storage: storage,
+                initialStorageState: .initializing
+            )
+        )
+
+        // Start delayed bootstrap and immediately perform user activity (Space switch, new normal tab, private tab).
+        let bootstrapTask = Task { @MainActor in
+            await engine.bootstrapStorageAndRestoreSession()
+        }
+        try? await Task.sleep(nanoseconds: 10_000_000)
+
+        engine.selectSpace(id: designSpace)
+        let preRestoreNormal = engine.openNewTab(
+            in: .space(designSpace),
+            url: URL(string: "http://127.0.0.1:1/pre-restore-normal")!,
+            title: "Pre-Restore Normal"
+        )
+        let preRestorePrivate = engine.openNewPrivateTab(
+            url: URL(string: "http://127.0.0.1:1/pre-restore-private")!
+        )
+
+        await bootstrapTask.value
+
+        XCTAssertEqual(engine.sessionRestoreStatus, .restored)
+        XCTAssertNotNil(engine.tabStore.tab(withID: restoredSavedTab.id), "Restored saved tab must be present")
+        XCTAssertNotNil(engine.tabStore.tab(withID: preRestoreNormal.id), "Pre-restore user normal tab must survive restore")
+        XCTAssertNotNil(engine.tabStore.tab(withID: preRestorePrivate.id), "Pre-restore live private tab must survive restore")
+        XCTAssertEqual(engine.activeTabID, preRestorePrivate.id, "Active private tab must remain focused")
+        XCTAssertNotNil(registry.existingWebView(for: preRestorePrivate.id), "Live private WebView must not be torn down")
+    }
+
+    func testA71SpaceSwitchDuringDelayedClearTargetsOriginallyConfirmedSpace() async {
+        let storage = RecordingPhase3Storage()
+        await storage.setDelays(clearSpaceNs: 60_000_000)
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engSpace = spaces[0].id
+        let designSpace = spaces[1].id
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: registry,
+                storage: storage
+            )
+        )
+
+        engine.selectSpace(id: engSpace)
+        let clearTask = Task { @MainActor in
+            await engine.clearCurrentSpaceData(
+                spaceID: engSpace,
+                scope: DataClearingScope(
+                    clearHistory: true,
+                    clearSiteData: true,
+                    clearDownloads: false,
+                    clearBookmarksAndFavorites: false,
+                    clearSavedTabsAndPins: false
+                )
+            )
+        }
+
+        // Switch Space while clearing is suspended in storage.
+        try? await Task.sleep(nanoseconds: 10_000_000)
+        engine.selectSpace(id: designSpace)
+
+        let result = await clearTask.value
+        XCTAssertEqual(result.outcome, .completeSuccess)
+        let clearCalls = await storage.clearSpaceCalls
+        XCTAssertEqual(clearCalls.count, 1)
+        XCTAssertEqual(clearCalls.first?.spaceID, engSpace, "Clear must target originally confirmed Engineering Space, not Design")
+        XCTAssertEqual(engine.activeSpaceID, designSpace)
+    }
+
+    func testA72PostClearSnapshotOrMetadataFailureReportsPartialSuccessNeverComplete() async {
+        let storage = RecordingPhase3Storage()
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engSpace = spaces[0].id
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: registry,
+                storage: storage
+            )
+        )
+
+        await storage.setFailSaveSessionError(StorageRuntimeError.unavailable("disk full during snapshot"))
+        await storage.setFailListBookmarksError(StorageRuntimeError.unavailable("read failed"))
+
+        let result = await engine.clearCurrentSpaceData(
+            spaceID: engSpace,
+            scope: DataClearingScope(
+                clearHistory: true,
+                clearSiteData: true,
+                clearDownloads: false,
+                clearBookmarksAndFavorites: false,
+                clearSavedTabsAndPins: false
+            )
+        )
+
+        XCTAssertEqual(result.outcome, .partialSuccess)
+        XCTAssertTrue(result.failedCategories.contains("session snapshot update"))
+        XCTAssertTrue(result.failedCategories.contains("metadata refresh"))
+        XCTAssertFalse(result.errorMessages.isEmpty)
+    }
+
+    func testA73PrepareForTerminationReportsSucceededFailedTimedOutAndDegradedStorage() async {
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+
+        // 1. Succeeded
+        let okStorage = RecordingPhase3Storage()
+        let okEngine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: makeTrackedRegistry(runtime: runtime),
+                storage: okStorage
+            )
+        )
+        _ = okEngine.openNewTab(url: URL(string: "http://127.0.0.1:1/ok")!)
+        let okReport = await okEngine.prepareForTermination(timeoutSeconds: 2.0)
+        XCTAssertEqual(okReport.outcome, .succeeded)
+        XCTAssertFalse(okEngine.hasUnsavedNormalSessionChanges)
+        await okEngine.closeStorageForTermination()
+        let closedCount = await okStorage.closeStorageCallCount
+        XCTAssertEqual(closedCount, 1)
+
+        // 2. Failed write
+        let failStorage = RecordingPhase3Storage()
+        await failStorage.setFailSaveSessionError(StorageRuntimeError.unavailable("read-only volume"))
+        let failEngine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: makeTrackedRegistry(runtime: runtime),
+                storage: failStorage
+            )
+        )
+        let failReport = await failEngine.prepareForTermination(timeoutSeconds: 2.0)
+        if case .failed(let reasons) = failReport.outcome {
+            XCTAssertTrue(reasons.contains(where: { $0.contains("read-only volume") }))
+        } else {
+            XCTFail("Expected `.failed` termination report, got \(failReport.outcome)")
+        }
+
+        // 3. Timed out
+        let slowStorage = RecordingPhase3Storage()
+        await slowStorage.setDelays(saveSessionNs: 600_000_000)
+        let slowEngine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: makeTrackedRegistry(runtime: runtime),
+                storage: slowStorage
+            )
+        )
+        let timeoutReport = await slowEngine.prepareForTermination(timeoutSeconds: 0.08)
+        if case .timedOut(let count) = timeoutReport.outcome {
+            XCTAssertGreaterThanOrEqual(count, 1)
+        } else {
+            XCTFail("Expected `.timedOut` termination report, got \(timeoutReport.outcome)")
+        }
+
+        // 4. Degraded storage with unsaved normal session changes
+        let degradedStorage = RecordingPhase3Storage()
+        await degradedStorage.setAvailabilityState(
+            .degradedTemporary(kind: .permissionOrReadOnly, reason: "Read-only directory", canRetry: true)
+        )
+        let degradedEngine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: makeTrackedRegistry(runtime: runtime),
+                storage: degradedStorage,
+                initialStorageState: .degradedTemporary(kind: .permissionOrReadOnly, reason: "Read-only directory", canRetry: true)
+            )
+        )
+        _ = degradedEngine.openNewTab(url: URL(string: "http://127.0.0.1:1/unsaved")!)
+        let degradedReport = await degradedEngine.prepareForTermination(timeoutSeconds: 2.0)
+        XCTAssertEqual(degradedReport.outcome, .degradedStorage(reason: "Read-only directory"))
     }
 }

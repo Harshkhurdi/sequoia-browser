@@ -150,10 +150,23 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
     private var destroyedPrivateSessionIDs: Set<UUID> = []
 
     @ObservationIgnored
-    private var clearingGeneration: UInt64 = 0
+    private var clearingGenerationBySpace: [UUID: UInt64] = [:]
+
+    @ObservationIgnored
+    private var globalClearingGeneration: UInt64 = 0
 
     @ObservationIgnored
     private var lastPersistenceTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var pendingPersistenceCount: Int = 0
+
+    @ObservationIgnored
+    private var pendingPersistenceErrors: [String] = []
+
+    public var pendingPersistenceOperationCount: Int {
+        pendingPersistenceCount
+    }
 
     public init(
         storage: BrowserStorageManaging = NoOpBrowserStorage(),
@@ -300,10 +313,14 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
     }
 
     /// Cancels active normal downloads for the target Space (or all normal Spaces if `nil`),
-    /// advances the clearing fence so late writes cannot resurrect records, and clears in-memory rows
-    /// without EVER deleting user files on disk (A24).
+    /// advances ONLY the affected scoped clearing generation so unrelated Spaces' writes stay intact,
+    /// and clears in-memory rows without EVER deleting user files on disk (A24/A68).
     public func clearNormalDownloadRecords(for spaceID: UUID?) {
-        clearingGeneration &+= 1
+        if let spaceID {
+            clearingGenerationBySpace[spaceID, default: 0] &+= 1
+        } else {
+            globalClearingGeneration &+= 1
+        }
         let matchingActiveIDs = activeDownloads.compactMap { id, active -> UUID? in
             guard case .space(let activeSpaceID) = active.identity else { return nil }
             if let spaceID, activeSpaceID != spaceID { return nil }
@@ -382,16 +399,24 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
         let removed = downloads.remove(at: index)
         if !removed.isPrivate {
             let storage = self.storage
-            enqueuePersistenceWrite(generation: clearingGeneration) {
+            let token = generationToken(for: removed.spaceID)
+            enqueuePersistenceWrite(spaceID: removed.spaceID, token: token) {
                 try await storage.deleteDownload(id: removed.id)
             }
         }
     }
 
     public func flushPendingPersistenceWrites() async {
+        _ = await flushPendingPersistenceWritesCapturingErrors()
+    }
+
+    public func flushPendingPersistenceWritesCapturingErrors() async -> [String] {
         if let task = lastPersistenceTask {
             await task.value
         }
+        let captured = pendingPersistenceErrors
+        pendingPersistenceErrors.removeAll()
+        return captured
     }
 
     @discardableResult
@@ -498,8 +523,8 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
             return nil
         }
 
-        let startGeneration = clearingGeneration
         let identity = active.identity
+        let startToken = generationToken(for: identity.spaceID)
 
         let sanitized = PrivacyBoundary.sanitizeDownloadFilename(suggestedFilename)
         downloads[index].filename = sanitized
@@ -512,11 +537,11 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
             isPrivate: identity.isPrivate
         )
 
-        // A24: Revalidate after suspending on the Save Panel — abort cleanly if cancelled, removed,
-        // cleared, or if the owning private session was destroyed while the panel was open!
+        // A24/A68: Revalidate after suspending on the Save Panel — abort cleanly if cancelled, removed,
+        // cleared for this Space, or if the owning private session was destroyed while the panel was open!
         guard activeDownloads[downloadID] != nil,
               !cancelledOrClearedDownloadIDs.contains(downloadID),
-              clearingGeneration == startGeneration
+              matchesGeneration(startToken, spaceID: identity.spaceID)
         else {
             return nil
         }
@@ -567,7 +592,7 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
             downloads[currentIndex].filename = finalURL.lastPathComponent
             downloads[currentIndex].destinationBookmark = bookmarkData
             let updated = downloads[currentIndex]
-            persistIfNormal(updated, generation: startGeneration)
+            persistIfNormal(updated, token: startToken)
         }
 
         return finalURL
@@ -638,25 +663,54 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
         activeDownloads[id]?.progressObservers = []
     }
 
-    private func persistIfNormal(_ record: DownloadRecord, generation: UInt64? = nil) {
+    private struct GenerationToken: Sendable, Equatable {
+        let global: UInt64
+        let space: UInt64
+    }
+
+    private func generationToken(for spaceID: UUID?) -> GenerationToken {
+        GenerationToken(
+            global: globalClearingGeneration,
+            space: spaceID.flatMap { clearingGenerationBySpace[$0] } ?? 0
+        )
+    }
+
+    private func matchesGeneration(_ token: GenerationToken, spaceID: UUID?) -> Bool {
+        guard globalClearingGeneration == token.global else {
+            return false
+        }
+        if let spaceID {
+            return (clearingGenerationBySpace[spaceID] ?? 0) == token.space
+        }
+        return true
+    }
+
+    private func persistIfNormal(_ record: DownloadRecord, token: GenerationToken? = nil) {
         guard !record.isPrivate else { return }
-        let expectedGeneration = generation ?? clearingGeneration
+        let expectedToken = token ?? generationToken(for: record.spaceID)
         let storage = self.storage
-        enqueuePersistenceWrite(generation: expectedGeneration) {
+        enqueuePersistenceWrite(spaceID: record.spaceID, token: expectedToken) {
             try await storage.upsertDownload(record)
         }
     }
 
     private func enqueuePersistenceWrite(
-        generation: UInt64,
+        spaceID: UUID?,
+        token: GenerationToken,
         operation: @escaping @Sendable () async throws -> Void
     ) {
+        pendingPersistenceCount += 1
         let previous = lastPersistenceTask
         let next = Task { @MainActor [weak self] in
+            defer {
+                if let self {
+                    self.pendingPersistenceCount = max(0, self.pendingPersistenceCount - 1)
+                }
+            }
             if let previous {
                 await previous.value
             }
-            guard let self, !Task.isCancelled, self.clearingGeneration == generation else {
+            guard let self, !Task.isCancelled, self.matchesGeneration(token, spaceID: spaceID) else {
                 return
             }
             do {
@@ -667,9 +721,13 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
                 if case .rejectedByPrivacyPolicy = storageError {
                     return
                 }
-                self.onPersistenceError?(storageError.localizedDescription)
+                let message = storageError.localizedDescription
+                self.pendingPersistenceErrors.append(message)
+                self.onPersistenceError?(message)
             } catch {
-                self.onPersistenceError?(error.localizedDescription)
+                let message = error.localizedDescription
+                self.pendingPersistenceErrors.append(message)
+                self.onPersistenceError?(message)
             }
         }
         lastPersistenceTask = next

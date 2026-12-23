@@ -55,6 +55,12 @@ public final class BrowserEngine {
     /// Surfaces storage initialization, recovery, or degraded temporary-session status (A03/A21/A30).
     public private(set) var storageAvailabilityState: StorageAvailabilityState
 
+    /// Explicit session restoration lifecycle state guarding against overwriting unread data (A69).
+    public private(set) var sessionRestoreStatus: SessionRestoreStatus
+
+    /// True when normal-Space session mutations have occurred since the last successful flush (A67/A73).
+    public private(set) var hasUnsavedNormalSessionChanges: Bool = false
+
     /// Surfaces database corruption recovery information from Phase 3 GRDB storage when present.
     public var databaseRecoveryNotice: DatabaseRecoveryNotice?
 
@@ -122,6 +128,13 @@ public final class BrowserEngine {
     @ObservationIgnored
     private var findGeneration: UInt64 = 0
 
+    private struct ScopedWriteToken: Sendable, Equatable {
+        let category: PersistenceWriteCategory
+        let spaceID: UUID?
+        let globalGeneration: UInt64
+        let spaceGeneration: UInt64
+    }
+
     @ObservationIgnored
     private var pendingSessionSaveTask: Task<Void, Never>?
 
@@ -129,7 +142,19 @@ public final class BrowserEngine {
     private var lastPersistenceTask: Task<Void, Never>?
 
     @ObservationIgnored
-    private var clearingGeneration: UInt64 = 0
+    private var pendingPersistenceCount: Int = 0
+
+    @ObservationIgnored
+    private var isCapturingFlushErrors: Bool = false
+
+    @ObservationIgnored
+    private var flushCapturedErrors: [String] = []
+
+    @ObservationIgnored
+    private var globalWriteGenByCategory: [PersistenceWriteCategory: UInt64] = [:]
+
+    @ObservationIgnored
+    private var spaceWriteGenByCategory: [PersistenceWriteCategory: [UUID: UInt64]] = [:]
 
     @ObservationIgnored
     private var metadataRefreshGeneration: UInt64 = 0
@@ -139,6 +164,18 @@ public final class BrowserEngine {
 
     @ObservationIgnored
     private var hasCompletedInitialRestore = false
+
+    @ObservationIgnored
+    private var inFlightBootstrapTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var userTouchedTabIDsBeforeRestore: Set<UUID> = []
+
+    @ObservationIgnored
+    private var userSelectedSpaceBeforeRestore: UUID?
+
+    @ObservationIgnored
+    private var userPerformedPreRestoreActivity = false
 
     @ObservationIgnored
     private var lastRecordedHistoryURLByTab: [UUID: String] = [:]
@@ -188,6 +225,7 @@ public final class BrowserEngine {
         self.commandSearch = commandSearch
         self.storage = storage
         self.storageAvailabilityState = resolvedStorageState
+        self.sessionRestoreStatus = (resolvedStorageState == .initializing) ? .notStarted : .emptyInitial
         self.downloadManager = DownloadManager(
             storage: storage,
             destinationChooser: destinationChooser,
@@ -221,37 +259,178 @@ public final class BrowserEngine {
         !activeTab.isStartPage && PrivacyBoundary.isSafeForExternalBrowserHandoff(url: activeTab.url)
     }
 
-    /// One-shot async storage initialization and session restoration (A03/A21/A30).
-    /// Gates early session writes until restoration finishes so startup never overwrites saved tabs.
+    /// One-shot async storage initialization and session restoration (A03/A21/A30/A69/A70).
+    /// Gates early session writes until restoration finishes and preserves any pre-restore user activity.
     public func bootstrapStorageAndRestoreSession() async {
+        if let inFlight = inFlightBootstrapTask {
+            await inFlight.value
+            return
+        }
         guard !hasBootstrappedSession else { return }
         hasBootstrappedSession = true
 
-        let state = await storage.initializeStorageIfNeeded()
-        storageAvailabilityState = state
-        databaseRecoveryNotice = state.recoveryNotice
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let state = await self.storage.initializeStorageIfNeeded()
+            self.storageAvailabilityState = state
+            self.databaseRecoveryNotice = state.recoveryNotice
 
-        if state.isPersistent {
-            await restoreSession()
-            hasCompletedInitialRestore = true
-        } else {
-            await refreshSpaceMetadata()
+            if state.isPersistent {
+                await self.restoreSession()
+            } else {
+                await self.refreshSpaceMetadata()
+            }
         }
+        inFlightBootstrapTask = task
+        await task.value
+        inFlightBootstrapTask = nil
     }
 
     public func retryStorageInitialization() async {
+        if let inFlight = inFlightBootstrapTask {
+            await inFlight.value
+        }
+
         let state = await storage.retryStorageInitialization()
         storageAvailabilityState = state
         databaseRecoveryNotice = state.recoveryNotice
 
         if state.isPersistent {
             lastPersistenceError = nil
+            let hadTemporaryActivity = userPerformedPreRestoreActivity || hasUnsavedNormalSessionChanges
             if !hasCompletedInitialRestore {
                 await restoreSession()
-                hasCompletedInitialRestore = true
+                if sessionRestoreStatus.allowsSessionOverwrite && (hadTemporaryActivity || hasUnsavedNormalSessionChanges) {
+                    await persistSessionNow()
+                }
             } else {
                 await persistSessionNow()
                 await refreshSpaceMetadata()
+            }
+        }
+    }
+
+    // MARK: - Explicit Shutdown & Bounded Termination Flush (A67 / A73)
+
+    /// Flushes pending normal persistence writes within a bounded timeout and reports the exact
+    /// outcome honestly so app termination can warn the user instead of silently dropping writes.
+    public func prepareForTermination(timeoutSeconds: TimeInterval = 5.0) async -> TerminationFlushReport {
+        let deadline = Date().addingTimeInterval(max(0.05, timeoutSeconds))
+        let remainingSeconds: () -> TimeInterval = {
+            max(0.0, deadline.timeIntervalSinceNow)
+        }
+
+        if let bootstrap = inFlightBootstrapTask {
+            let bootstrapResult = await awaitWithTimeout(seconds: remainingSeconds()) {
+                await bootstrap.value
+                return []
+            }
+            if !bootstrapResult.completed {
+                let remaining = max(1, pendingPersistenceCount + downloadManager.pendingPersistenceOperationCount)
+                return TerminationFlushReport(
+                    outcome: .timedOut(pendingCount: remaining),
+                    pendingOperationsRemaining: remaining
+                )
+            }
+        }
+
+        if case .degradedTemporary(_, let reason, _) = storageAvailabilityState,
+           hasUnsavedNormalSessionChanges
+        {
+            return TerminationFlushReport(
+                outcome: .degradedStorage(reason: reason),
+                pendingOperationsRemaining: max(1, pendingPersistenceCount + downloadManager.pendingPersistenceOperationCount)
+            )
+        }
+
+        pendingSessionSaveTask?.cancel()
+        pendingSessionSaveTask = nil
+
+        flushCapturedErrors.removeAll()
+        isCapturingFlushErrors = true
+        defer { isCapturingFlushErrors = false }
+
+        if storageAvailabilityState.isPersistent && sessionRestoreStatus.allowsSessionOverwrite {
+            let snapshot = makeSessionSnapshot()
+            let storage = self.storage
+            enqueuePersistenceWrite(category: .sessionSnapshot, spaceID: nil) {
+                try await storage.saveSessionSnapshot(snapshot)
+            }
+        }
+
+        let waitResult = await awaitWithTimeout(seconds: remainingSeconds()) { [weak self] in
+            guard let self else { return [] }
+            if let task = self.lastPersistenceTask {
+                await task.value
+            }
+            let downloadErrors = await self.downloadManager.flushPendingPersistenceWritesCapturingErrors()
+            return self.flushCapturedErrors + downloadErrors
+        }
+
+        if !waitResult.completed {
+            let remaining = max(1, pendingPersistenceCount + downloadManager.pendingPersistenceOperationCount)
+            return TerminationFlushReport(
+                outcome: .timedOut(pendingCount: remaining),
+                pendingOperationsRemaining: remaining
+            )
+        }
+
+        if !waitResult.errors.isEmpty {
+            return TerminationFlushReport(
+                outcome: .failed(reasons: waitResult.errors),
+                pendingOperationsRemaining: pendingPersistenceCount + downloadManager.pendingPersistenceOperationCount
+            )
+        }
+
+        hasUnsavedNormalSessionChanges = false
+        return TerminationFlushReport(outcome: .succeeded, pendingOperationsRemaining: 0)
+    }
+
+    public func closeStorageForTermination() async {
+        pendingSessionSaveTask?.cancel()
+        pendingSessionSaveTask = nil
+        inFlightBootstrapTask?.cancel()
+        inFlightBootstrapTask = nil
+        downloadManager.cancelAllActiveDownloads()
+
+        for tab in tabStore.tabs {
+            teardownTabResources(for: tab.id)
+        }
+
+        try? await storage.closeStorage()
+    }
+
+    public func shutdownAndCloseStorage() async {
+        _ = await prepareForTermination(timeoutSeconds: 2.0)
+        await closeStorageForTermination()
+    }
+
+    private func awaitWithTimeout(
+        seconds: TimeInterval,
+        operation: @escaping @MainActor () async -> [String]
+    ) async -> (completed: Bool, errors: [String]) {
+        guard seconds > 0 else {
+            return (false, [])
+        }
+        return await withCheckedContinuation { continuation in
+            var resumed = false
+            var timerTask: Task<Void, Never>?
+
+            Task { @MainActor in
+                let errors = await operation()
+                if !resumed {
+                    resumed = true
+                    timerTask?.cancel()
+                    continuation.resume(returning: (true, errors))
+                }
+            }
+
+            timerTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(max(0.01, seconds)))
+                if !resumed {
+                    resumed = true
+                    continuation.resume(returning: (false, []))
+                }
             }
         }
     }
@@ -382,12 +561,12 @@ public final class BrowserEngine {
         async let dbBookmarksTask: [BookmarkRecord] = (try? await storage.searchBookmarks(
             spaceID: spaceID,
             query: trimmed,
-            limit: 15
+            limit: 25
         )) ?? []
         async let dbHistoryTask: [HistoryRecord] = (try? await storage.searchHistory(
             spaceID: spaceID,
             query: trimmed,
-            limit: 20
+            limit: 25
         )) ?? []
 
         let (dbBookmarks, dbHistory) = await (dbBookmarksTask, dbHistoryTask)
@@ -395,15 +574,19 @@ public final class BrowserEngine {
             return []
         }
 
-        var mergedBookmarks = bookmarksForActiveSpace
+        // A75: Keep merge strictly bounded so 1,000+ bookmarks & 10,000+ history stay fast per keystroke.
+        var mergedBookmarks = dbBookmarks
         var seenBookmarkURLs = Set(mergedBookmarks.map(\.url))
-        for record in dbBookmarks where seenBookmarkURLs.insert(record.url).inserted {
+        for record in bookmarksForActiveSpace.prefix(50) where seenBookmarkURLs.insert(record.url).inserted {
             mergedBookmarks.append(record)
         }
 
-        var mergedHistory = recentHistoryForActiveSpace
+        var mergedHistory = dbHistory
         var seenHistoryURLs = Set(mergedHistory.map(\.url))
-        for record in dbHistory where seenHistoryURLs.insert(record.url).inserted {
+        let fallbackHistoryCap = dbHistory.isEmpty ? 50 : 20
+        for record in recentHistoryForActiveSpace.prefix(fallbackHistoryCap)
+        where seenHistoryURLs.insert(record.url).inserted
+        {
             mergedHistory.append(record)
         }
 
@@ -556,7 +739,7 @@ public final class BrowserEngine {
         if bookmarksForActiveSpace.contains(where: { $0.url == urlString }) {
             bookmarksForActiveSpace.removeAll(where: { $0.url == urlString })
             bookmarksCacheBySpace[spaceID] = bookmarksForActiveSpace
-            enqueuePersistenceWrite { [weak self] in
+            enqueuePersistenceWrite(category: .bookmarksAndFavorites, spaceID: spaceID) { [weak self] in
                 try await storage.deleteBookmarkByURL(spaceID: spaceID, url: urlString)
                 await self?.refreshBookmarksAndFavorites(for: spaceID)
             }
@@ -578,7 +761,7 @@ public final class BrowserEngine {
             )
             bookmarksForActiveSpace.append(record)
             bookmarksCacheBySpace[spaceID] = bookmarksForActiveSpace
-            enqueuePersistenceWrite { [weak self] in
+            enqueuePersistenceWrite(category: .bookmarksAndFavorites, spaceID: spaceID) { [weak self] in
                 _ = try await storage.upsertBookmark(record)
                 await self?.refreshBookmarksAndFavorites(for: spaceID)
             }
@@ -590,7 +773,7 @@ public final class BrowserEngine {
         bookmarksForActiveSpace.removeAll(where: { $0.id == id })
         bookmarksCacheBySpace[spaceID] = bookmarksForActiveSpace
         let storage = self.storage
-        enqueuePersistenceWrite { [weak self] in
+        enqueuePersistenceWrite(category: .bookmarksAndFavorites, spaceID: spaceID) { [weak self] in
             try await storage.deleteBookmark(id: id, spaceID: spaceID)
             await self?.refreshBookmarksAndFavorites(for: spaceID)
         }
@@ -605,6 +788,40 @@ public final class BrowserEngine {
         let recent = (try? await storage.listRecentHistory(spaceID: spaceID, limit: 100)) ?? []
         historyCacheBySpace[spaceID] = recent
         if activeSpaceID == spaceID && metadataRefreshGeneration == expectedGeneration {
+            recentHistoryForActiveSpace = recent
+        }
+        await downloadManager.loadNormalDownloads(for: spaceID)
+    }
+
+    /// Strict throwing metadata refresh used after destructive clearing so read failures are
+    /// reported honestly in `DataClearingResult` instead of swallowed (A72).
+    private func refreshSpaceMetadataStrict(for spaceID: UUID) async throws {
+        metadataRefreshGeneration &+= 1
+        let expectedGeneration = metadataRefreshGeneration
+
+        let bookmarks = try await storage.listBookmarks(spaceID: spaceID)
+        let startFavorites = try await storage.listStartFavorites(spaceID: spaceID)
+        let recent = try await storage.listRecentHistory(spaceID: spaceID, limit: 100)
+
+        var slots = FavoriteSlot.emptySlots(for: spaceID)
+        for favorite in startFavorites {
+            let idx = favorite.sortOrder
+            if slots.indices.contains(idx) {
+                slots[idx] = FavoriteSlot(
+                    slotIndex: idx,
+                    spaceID: spaceID,
+                    title: favorite.title,
+                    url: favorite.url,
+                    bookmarkID: favorite.id
+                )
+            }
+        }
+        favoritesBySpace[spaceID] = slots
+        bookmarksCacheBySpace[spaceID] = bookmarks
+        historyCacheBySpace[spaceID] = recent
+
+        if activeSpaceID == spaceID && metadataRefreshGeneration == expectedGeneration {
+            bookmarksForActiveSpace = bookmarks
             recentHistoryForActiveSpace = recent
         }
         await downloadManager.loadNormalDownloads(for: spaceID)
@@ -642,7 +859,7 @@ public final class BrowserEngine {
 
     private func persistStartFavorites(spaceID: UUID, slots: [FavoriteSlot]) {
         let storage = self.storage
-        enqueuePersistenceWrite {
+        enqueuePersistenceWrite(category: .bookmarksAndFavorites, spaceID: spaceID) {
             try await storage.saveStartFavorites(spaceID: spaceID, slots: slots)
         }
     }
@@ -712,10 +929,10 @@ public final class BrowserEngine {
     public func persistSessionNow() async {
         pendingSessionSaveTask?.cancel()
         pendingSessionSaveTask = nil
-        if storageAvailabilityState != .initializing {
+        if storageAvailabilityState.isPersistent && sessionRestoreStatus.allowsSessionOverwrite {
             let snapshot = makeSessionSnapshot()
             let storage = self.storage
-            enqueuePersistenceWrite {
+            enqueuePersistenceWrite(category: .sessionSnapshot, spaceID: nil) {
                 try await storage.saveSessionSnapshot(snapshot)
             }
         }
@@ -731,10 +948,10 @@ public final class BrowserEngine {
         pendingSessionSaveTask?.cancel()
         pendingSessionSaveTask = nil
 
-        if saveSnapshotIfPending && hadDebouncedSave && storageAvailabilityState.isPersistent {
+        if saveSnapshotIfPending && hadDebouncedSave && storageAvailabilityState.isPersistent && sessionRestoreStatus.allowsSessionOverwrite {
             let snapshot = makeSessionSnapshot()
             let storage = self.storage
-            enqueuePersistenceWrite {
+            enqueuePersistenceWrite(category: .sessionSnapshot, spaceID: nil) {
                 try await storage.saveSessionSnapshot(snapshot)
             }
         }
@@ -743,22 +960,59 @@ public final class BrowserEngine {
             await task.value
         }
         await downloadManager.flushPendingPersistenceWrites()
+        if lastPersistenceError == nil && storageAvailabilityState.isPersistent && sessionRestoreStatus.allowsSessionOverwrite {
+            hasUnsavedNormalSessionChanges = false
+        }
     }
 
+    /// Restores the saved normal-browsing session with strict read-error distinction (A69) and
+    /// merges any pre-restore / temporary-session user tabs & live Private tabs cleanly (A70).
     public func restoreSession() async {
+        sessionRestoreStatus = .inProgress
         databaseRecoveryNotice = await storage.recoveryNotice
         let currentState = await storage.availabilityState
         storageAvailabilityState = currentState
 
-        guard let snapshot = try? await storage.loadSessionSnapshot(),
-              !snapshot.spaces.isEmpty
-        else {
+        let snapshot: SessionSnapshot?
+        do {
+            snapshot = try await storage.loadSessionSnapshot()
+        } catch is CancellationError {
+            sessionRestoreStatus = .notStarted
+            return
+        } catch {
+            // A69: Distinguish failed read from empty DB — NEVER overwrite unread saved session data!
+            let kind = BrowserDatabase.classifyOpenFailure(error)
+            sessionRestoreStatus = .failed(kind: kind, reason: error.localizedDescription)
+            storageAvailabilityState = .degradedTemporary(
+                kind: kind,
+                reason: "Could not restore saved session: \(error.localizedDescription)",
+                canRetry: true
+            )
+            hasCompletedInitialRestore = false
+            return
+        }
+
+        guard let snapshot, !snapshot.spaces.isEmpty else {
+            sessionRestoreStatus = .emptyInitial
+            hasCompletedInitialRestore = true
             await refreshSpaceMetadata()
             return
         }
 
-        // Tear down existing live views before swapping in restored state.
-        for existingTab in tabStore.tabs {
+        // A70: Capture any live Private tabs and pre-restore / temporary user-touched normal tabs
+        // so delayed startup restoration or storage retry NEVER discards user activity!
+        let wasViewingPrivate = tabStore.activeTab.isPrivate
+        let preRestoreActiveTabID = tabStore.activeTabID
+        let preRestoreSpacesByID = Dictionary(uniqueKeysWithValues: tabStore.spaces.map { ($0.id, $0) })
+        let preservedPrivateTabs = tabStore.tabs.filter(\.isPrivate)
+        let preservedNormalTabs = tabStore.tabs.filter { tab in
+            guard !tab.isPrivate else { return false }
+            return userTouchedTabIDsBeforeRestore.contains(tab.id) || (!tab.isStartPage && tab.url != nil)
+        }
+        let preservedTabIDs = Set(preservedPrivateTabs.map(\.id) + preservedNormalTabs.map(\.id))
+
+        // Tear down ONLY unpreserved initial placeholder tabs; keep live user & private WebViews intact.
+        for existingTab in tabStore.tabs where !preservedTabIDs.contains(existingTab.id) {
             teardownTabResources(for: existingTab.id)
         }
 
@@ -786,9 +1040,14 @@ public final class BrowserEngine {
             foregroundTabID = savedInActiveSpace.first?.id
         }
 
+        let userKeptPreRestoreFocus = wasViewingPrivate
+            || (userPerformedPreRestoreActivity && (preservedTabIDs.contains(preRestoreActiveTabID) || userSelectedSpaceBeforeRestore != nil))
+
         var restoredTabs: [BrowserTab] = []
-        restoredTabs.reserveCapacity(sortedSaved.count)
-        for saved in sortedSaved {
+        restoredTabs.reserveCapacity(sortedSaved.count + preservedNormalTabs.count + preservedPrivateTabs.count)
+        let preservedNormalIDs = Set(preservedNormalTabs.map(\.id))
+
+        for saved in sortedSaved where !preservedNormalIDs.contains(saved.id) {
             var validatedURL: URL?
             if let rawURL = saved.url, !rawURL.isEmpty {
                 if case .navigate(let safeURL) = urlResolver.resolve(rawURL, searchConfig: settings.searchProvider),
@@ -798,7 +1057,7 @@ public final class BrowserEngine {
                 }
             }
 
-            let isForeground = (saved.id == foregroundTabID)
+            let isForeground = !userKeptPreRestoreFocus && (saved.id == foregroundTabID)
             let shouldLazyLoad = (validatedURL != nil) && !isForeground
             let tab = BrowserTab(
                 id: saved.id,
@@ -814,10 +1073,63 @@ public final class BrowserEngine {
             restoredTabs.append(tab)
         }
 
+        // Map preserved pre-restore normal tabs into valid restored Spaces.
+        let restoredSpaceIDs = Set(snapshot.spaces.map(\.id))
+        var mappedPreservedActiveID = preRestoreActiveTabID
+        var mappedPreservedNormalTabs: [BrowserTab] = []
+        for tab in preservedNormalTabs {
+            let sourceSpaceID = tab.identity.spaceID
+            let targetSpaceID: UUID
+            if let sourceSpaceID, restoredSpaceIDs.contains(sourceSpaceID) {
+                targetSpaceID = sourceSpaceID
+            } else if let sourceSpaceID,
+                      let oldName = preRestoreSpacesByID[sourceSpaceID]?.name,
+                      let matchedByName = snapshot.spaces.first(where: { $0.name == oldName })
+            {
+                targetSpaceID = matchedByName.id
+            } else {
+                targetSpaceID = resolvedActiveSpaceID
+            }
+
+            if tab.identity == .space(targetSpaceID) {
+                mappedPreservedNormalTabs.append(tab)
+            } else {
+                // Live WebView cannot cross identities; recreate tab entry cleanly in the target Space.
+                teardownTabResources(for: tab.id)
+                let migrated = BrowserTab(
+                    id: UUID(),
+                    identity: .space(targetSpaceID),
+                    pinID: nil,
+                    isPinned: tab.isPinned,
+                    isStartPage: tab.isStartPage,
+                    title: tab.title,
+                    url: tab.url,
+                    isPendingLazyLoad: !tab.isStartPage && tab.url != nil,
+                    lastActiveAt: tab.lastActiveAt
+                )
+                if tab.id == preRestoreActiveTabID {
+                    mappedPreservedActiveID = migrated.id
+                }
+                mappedPreservedNormalTabs.append(migrated)
+            }
+        }
+
+        let targetInitialActiveSpaceID: UUID
+        if let userSpace = userSelectedSpaceBeforeRestore, restoredSpaceIDs.contains(userSpace) {
+            targetInitialActiveSpaceID = userSpace
+        } else if let userSpace = userSelectedSpaceBeforeRestore,
+                  let oldName = preRestoreSpacesByID[userSpace]?.name,
+                  let matched = snapshot.spaces.first(where: { $0.name == oldName })
+        {
+            targetInitialActiveSpaceID = matched.id
+        } else {
+            targetInitialActiveSpaceID = resolvedActiveSpaceID
+        }
+
         let restoredStore = TabStore(
             spaces: snapshot.spaces,
-            initialTabs: restoredTabs,
-            activeSpaceID: resolvedActiveSpaceID,
+            initialTabs: restoredTabs + mappedPreservedNormalTabs + preservedPrivateTabs,
+            activeSpaceID: targetInitialActiveSpaceID,
             globalPins: snapshot.globalPins
         )
         restoredStore.syncGlobalPinsAcrossNormalSpaces()
@@ -827,9 +1139,18 @@ public final class BrowserEngine {
                 restoredStore.selectTab(id: selectedID)
             }
         }
-        restoredStore.selectSpace(id: resolvedActiveSpaceID)
+
+        if wasViewingPrivate && restoredStore.tab(withID: preRestoreActiveTabID) != nil {
+            restoredStore.selectTab(id: preRestoreActiveTabID)
+        } else if userPerformedPreRestoreActivity && restoredStore.tab(withID: mappedPreservedActiveID) != nil {
+            restoredStore.selectTab(id: mappedPreservedActiveID)
+        } else {
+            restoredStore.selectSpace(id: targetInitialActiveSpaceID)
+        }
 
         self.tabStore = restoredStore
+        self.sessionRestoreStatus = .restored
+        self.hasCompletedInitialRestore = true
 
         var updatedFavorites: [UUID: [FavoriteSlot]] = [:]
         for space in restoredStore.spaces {
@@ -837,24 +1158,38 @@ public final class BrowserEngine {
         }
         self.favoritesBySpace = updatedFavorites
 
-        // Load ONLY the foreground active tab (if it has a non-nil URL); all background tabs remain lazy.
+        let hadPreservedNormalActivity = !mappedPreservedNormalTabs.isEmpty
+        userTouchedTabIDsBeforeRestore.removeAll()
+        userSelectedSpaceBeforeRestore = nil
+        userPerformedPreRestoreActivity = false
+        if hadPreservedNormalActivity {
+            hasUnsavedNormalSessionChanges = true
+        }
+
+        // Load ONLY the foreground active tab if it has a non-nil URL and no live WebView yet.
         let foregroundTab = self.activeTab
-        if !foregroundTab.isStartPage, let url = foregroundTab.url {
+        if !foregroundTab.isStartPage,
+           let url = foregroundTab.url,
+           registry.existingWebView(for: foregroundTab.id) == nil
+        {
+            tabStore.updateTab(id: foregroundTab.id) { $0.isPendingLazyLoad = false }
             loadValidatedURL(url, in: foregroundTab.id)
         }
 
         await refreshSpaceMetadata()
     }
 
-    // MARK: - Destructive Browsing Data Clearing (A04 / A05 — Never Deletes User Files on Disk)
+    // MARK: - Destructive Browsing Data Clearing (A04 / A05 / A65 / A66 / A68 / A71 / A72)
 
     @discardableResult
     public func clearCurrentSpaceData(
+        spaceID: UUID? = nil,
         clearHistory: Bool = true,
         clearSiteData: Bool = true,
         clearDownloads: Bool = true
     ) async -> DataClearingResult {
         await clearCurrentSpaceData(
+            spaceID: spaceID,
             scope: DataClearingScope(
                 clearHistory: clearHistory,
                 clearSiteData: clearSiteData,
@@ -866,7 +1201,13 @@ public final class BrowserEngine {
     }
 
     @discardableResult
-    public func clearCurrentSpaceData(scope: DataClearingScope) async -> DataClearingResult {
+    public func clearCurrentSpaceData(
+        spaceID: UUID? = nil,
+        scope: DataClearingScope
+    ) async -> DataClearingResult {
+        // A71: Capture confirmed target Space synchronously BEFORE the first `await`.
+        let targetSpaceID = spaceID ?? activeSpaceID
+
         guard !scope.isEmpty else {
             return DataClearingResult(
                 outcome: .completeSuccess,
@@ -876,15 +1217,23 @@ public final class BrowserEngine {
             )
         }
 
-        clearingGeneration &+= 1
-        pendingSessionSaveTask?.cancel()
-        pendingSessionSaveTask = nil
+        // A68: Invalidate ONLY the exact (category, targetSpaceID) write generations being cleared
+        // so unrelated queued writes (other Spaces or unselected categories) drain and commit cleanly.
+        var categoriesToInvalidate: [PersistenceWriteCategory] = []
+        if scope.clearHistory { categoriesToInvalidate.append(.history) }
+        if scope.clearBookmarksAndFavorites { categoriesToInvalidate.append(.bookmarksAndFavorites) }
+        if scope.clearSavedTabsAndPins { categoriesToInvalidate.append(.sessionSnapshot) }
+        invalidateWrites(categories: categoriesToInvalidate, spaceID: targetSpaceID)
+
+        if scope.clearSavedTabsAndPins || scope.clearSiteData {
+            pendingSessionSaveTask?.cancel()
+            pendingSessionSaveTask = nil
+        }
         if let inFlight = lastPersistenceTask {
             await inFlight.value
         }
         await downloadManager.flushPendingPersistenceWrites()
 
-        let targetSpaceID = activeSpaceID
         var clearedCategories: [String] = []
         var failedCategories: [String] = []
         var errorMessages: [String] = []
@@ -893,33 +1242,47 @@ public final class BrowserEngine {
             downloadManager.clearNormalDownloadRecords(for: targetSpaceID)
         }
 
-        if scope.closesOpenTabs {
+        // A65 & A66: Distinguish closing tabs (`clearSavedTabsAndPins`) vs unloading live WebViews
+        // while preserving saved tabs, UUIDs, pins, order, selection, and globalPins (`clearSiteData`).
+        if scope.clearSavedTabsAndPins {
+            let currentActiveSpace = tabStore.activeSpaceID
+            let currentActiveTab = tabStore.activeTabID
+            let wasActiveInTargetSpace = (tabStore.activeTab.identity == .space(targetSpaceID))
+
             for tab in tabStore.tabs(inSpace: targetSpaceID) {
                 teardownTabResources(for: tab.id)
             }
             let remainingOtherTabs = tabStore.tabs.filter { $0.identity != .space(targetSpaceID) }
             let freshStart = BrowserTab(identity: .space(targetSpaceID))
-            let preservedGlobalPins = scope.clearSavedTabsAndPins ? [] : tabStore.globalPins
+            // A66: Current-Space clearing NEVER deletes globalPins shared with other Spaces!
             let rebuiltStore = TabStore(
                 spaces: tabStore.spaces,
                 initialTabs: remainingOtherTabs + [freshStart],
-                activeSpaceID: targetSpaceID,
-                globalPins: preservedGlobalPins
+                activeSpaceID: currentActiveSpace,
+                globalPins: tabStore.globalPins
             )
-            for (spaceID, tabID) in tabStore.selectedTabBySpace where spaceID != targetSpaceID {
-                if rebuiltStore.tab(withID: tabID)?.identity == .space(spaceID) {
+            for (otherSpaceID, tabID) in tabStore.selectedTabBySpace where otherSpaceID != targetSpaceID {
+                if rebuiltStore.tab(withID: tabID)?.identity == .space(otherSpaceID) {
                     rebuiltStore.selectTab(id: tabID)
                 }
             }
-            rebuiltStore.selectSpace(id: targetSpaceID)
+            if wasActiveInTargetSpace {
+                rebuiltStore.selectTab(id: freshStart.id)
+            } else if rebuiltStore.tab(withID: currentActiveTab) != nil {
+                rebuiltStore.selectTab(id: currentActiveTab)
+            } else {
+                rebuiltStore.selectSpace(id: currentActiveSpace)
+            }
             self.tabStore = rebuiltStore
+        } else if scope.unloadsLiveWebViewsWhilePreservingTabs {
+            unloadLiveWebViewsPreservingTabs(inSpaceIDs: [targetSpaceID])
         }
 
         let dbCategories: [String] = [
             scope.clearHistory ? "browsing history" : nil,
             scope.clearDownloads ? "download records" : nil,
             scope.clearBookmarksAndFavorites ? "bookmarks and Start Page favorites" : nil,
-            scope.clearSavedTabsAndPins ? "saved tabs and shared pins" : nil,
+            scope.clearSavedTabsAndPins ? "open/saved tabs and local pins" : nil,
         ].compactMap { $0 }
 
         if !dbCategories.isEmpty {
@@ -950,10 +1313,25 @@ public final class BrowserEngine {
             clearedCategories.append("cookies and cached site data")
         }
 
-        if storageAvailabilityState.isPersistent {
-            await persistSessionNow()
+        // A72: Surface post-clear session snapshot & metadata refresh errors honestly!
+        if storageAvailabilityState.isPersistent
+            && sessionRestoreStatus.allowsSessionOverwrite
+            && (scope.clearSavedTabsAndPins || scope.clearSiteData)
+        {
+            do {
+                try await storage.saveSessionSnapshot(makeSessionSnapshot())
+            } catch {
+                failedCategories.append("session snapshot update")
+                errorMessages.append(error.localizedDescription)
+            }
         }
-        await refreshSpaceMetadata()
+
+        do {
+            try await refreshSpaceMetadataStrict(for: targetSpaceID)
+        } catch {
+            failedCategories.append("metadata refresh")
+            errorMessages.append(error.localizedDescription)
+        }
 
         return makeClearingResult(
             clearedCategories: clearedCategories,
@@ -986,9 +1364,17 @@ public final class BrowserEngine {
             )
         }
 
-        clearingGeneration &+= 1
-        pendingSessionSaveTask?.cancel()
-        pendingSessionSaveTask = nil
+        // A68: Bump ONLY the global generation counters for selected categories.
+        var categoriesToInvalidate: [PersistenceWriteCategory] = []
+        if scope.clearHistory { categoriesToInvalidate.append(.history) }
+        if scope.clearBookmarksAndFavorites { categoriesToInvalidate.append(.bookmarksAndFavorites) }
+        if scope.clearSavedTabsAndPins { categoriesToInvalidate.append(.sessionSnapshot) }
+        invalidateWrites(categories: categoriesToInvalidate, spaceID: nil)
+
+        if scope.clearSavedTabsAndPins || scope.clearSiteData {
+            pendingSessionSaveTask?.cancel()
+            pendingSessionSaveTask = nil
+        }
         if let inFlight = lastPersistenceTask {
             await inFlight.value
         }
@@ -996,6 +1382,7 @@ public final class BrowserEngine {
 
         let currentSpaces = tabStore.spaces
         let currentActiveSpace = tabStore.activeSpaceID
+        let allNormalSpaceIDs = Set(currentSpaces.map(\.id))
         var clearedCategories: [String] = []
         var failedCategories: [String] = []
         var errorMessages: [String] = []
@@ -1004,26 +1391,34 @@ public final class BrowserEngine {
             downloadManager.clearNormalDownloadRecords(for: nil)
         }
 
-        if scope.closesOpenTabs {
+        if scope.clearSavedTabsAndPins {
             let privateTabs = tabStore.tabs.filter(\.isPrivate)
+            let wasViewingPrivate = tabStore.activeTab.isPrivate
+            let previousActiveTab = tabStore.activeTabID
+
             for tab in tabStore.tabs where !tab.isPrivate {
                 teardownTabResources(for: tab.id)
             }
             let freshStart = BrowserTab(identity: .space(currentActiveSpace))
-            let preservedGlobalPins = scope.clearSavedTabsAndPins ? [] : tabStore.globalPins
-            self.tabStore = TabStore(
+            let rebuiltStore = TabStore(
                 spaces: currentSpaces,
                 initialTabs: [freshStart] + privateTabs,
                 activeSpaceID: currentActiveSpace,
-                globalPins: preservedGlobalPins
+                globalPins: []
             )
+            if wasViewingPrivate, rebuiltStore.tab(withID: previousActiveTab) != nil {
+                rebuiltStore.selectTab(id: previousActiveTab)
+            }
+            self.tabStore = rebuiltStore
+        } else if scope.unloadsLiveWebViewsWhilePreservingTabs {
+            unloadLiveWebViewsPreservingTabs(inSpaceIDs: allNormalSpaceIDs)
         }
 
         let dbCategories: [String] = [
             scope.clearHistory ? "browsing history" : nil,
             scope.clearDownloads ? "download records" : nil,
             scope.clearBookmarksAndFavorites ? "bookmarks and Start Page favorites" : nil,
-            scope.clearSavedTabsAndPins ? "saved tabs and shared pins" : nil,
+            scope.clearSavedTabsAndPins ? "open/saved tabs, local pins, and shared cross-Space pins" : nil,
         ].compactMap { $0 }
 
         if !dbCategories.isEmpty {
@@ -1056,16 +1451,101 @@ public final class BrowserEngine {
             clearedCategories.append("cookies and cached site data")
         }
 
-        if storageAvailabilityState.isPersistent {
-            await persistSessionNow()
+        // A72: Surface post-clear snapshot & metadata refresh errors honestly!
+        if storageAvailabilityState.isPersistent
+            && sessionRestoreStatus.allowsSessionOverwrite
+            && (scope.clearSavedTabsAndPins || scope.clearSiteData)
+        {
+            do {
+                try await storage.saveSessionSnapshot(makeSessionSnapshot())
+            } catch {
+                failedCategories.append("session snapshot update")
+                errorMessages.append(error.localizedDescription)
+            }
         }
-        await refreshSpaceMetadata()
+
+        do {
+            try await refreshSpaceMetadataStrict(for: activeSpaceID)
+        } catch {
+            failedCategories.append("metadata refresh")
+            errorMessages.append(error.localizedDescription)
+        }
 
         return makeClearingResult(
             clearedCategories: clearedCategories,
             failedCategories: failedCategories,
             errorMessages: errorMessages
         )
+    }
+
+    /// A65: Tears down all live `WKWebView` instances in the specified normal Spaces while
+    /// preserving every genuine Start Page and eligible non-StartPage tab's exact UUID, URL,
+    /// pins, order, selection, and `globalPins`.
+    /// Retained eligible non-StartPage tabs are marked `isPendingLazyLoad = true` (no immediate reload);
+    /// transient unsafe/auth-secret or blank-popup tabs are dropped cleanly (spawning a single Start
+    /// Page only if that Space would otherwise become empty) so secrets never persist or linger in undo stacks.
+    private func unloadLiveWebViewsPreservingTabs(inSpaceIDs spaceIDs: Set<UUID>) {
+        var unsafeTabIDs = Set<UUID>()
+        var spacesWithTabsBefore = Set<UUID>()
+
+        for tab in tabStore.tabs {
+            guard case .space(let sid) = tab.identity, spaceIDs.contains(sid) else {
+                continue
+            }
+            spacesWithTabsBefore.insert(sid)
+            teardownTabResources(for: tab.id)
+            guard !tab.isStartPage else { continue }
+
+            if let url = tab.url, PrivacyBoundary.isEligibleForPersistence(url: url) {
+                let cleanTitle = PrivacyBoundary.sanitizedTitle(tab.title, fallbackURL: url)
+                tabStore.updateTab(id: tab.id) { current in
+                    current.title = cleanTitle
+                    current.isPendingLazyLoad = true
+                    current.isLoading = false
+                    current.estimatedProgress = 0
+                    current.canGoBack = false
+                    current.canGoForward = false
+                    current.lastError = nil
+                    current.isWebContentTerminated = false
+                }
+            } else {
+                unsafeTabIDs.insert(tab.id)
+            }
+        }
+
+        guard !unsafeTabIDs.isEmpty else {
+            return
+        }
+
+        let previousActiveSpaceID = tabStore.activeSpaceID
+        let previousActiveTabID = tabStore.activeTabID
+        let previousSelectedBySpace = tabStore.selectedTabBySpace
+        var retainedTabs = tabStore.tabs.filter { !unsafeTabIDs.contains($0.id) }
+
+        // Spawn a single clean Start Page ONLY for an affected Space that lost its last tab.
+        for sid in spacesWithTabsBefore {
+            if !retainedTabs.contains(where: { $0.identity == .space(sid) }) {
+                retainedTabs.append(BrowserTab(identity: .space(sid)))
+            }
+        }
+
+        let rebuiltStore = TabStore(
+            spaces: tabStore.spaces,
+            initialTabs: retainedTabs,
+            activeSpaceID: previousActiveSpaceID,
+            globalPins: tabStore.globalPins
+        )
+        for (sid, selectedID) in previousSelectedBySpace {
+            if rebuiltStore.tab(withID: selectedID)?.identity == .space(sid) {
+                rebuiltStore.selectTab(id: selectedID)
+            }
+        }
+        if rebuiltStore.tab(withID: previousActiveTabID) != nil {
+            rebuiltStore.selectTab(id: previousActiveTabID)
+        } else {
+            rebuiltStore.selectSpace(id: previousActiveSpaceID)
+        }
+        self.tabStore = rebuiltStore
     }
 
     private func makeClearingResult(
@@ -1089,17 +1569,59 @@ public final class BrowserEngine {
         )
     }
 
+    private func captureWriteToken(
+        category: PersistenceWriteCategory,
+        spaceID: UUID?
+    ) -> ScopedWriteToken {
+        let globalGen = globalWriteGenByCategory[category] ?? 0
+        let spaceGen = spaceID.flatMap { spaceWriteGenByCategory[category]?[$0] } ?? 0
+        return ScopedWriteToken(
+            category: category,
+            spaceID: spaceID,
+            globalGeneration: globalGen,
+            spaceGeneration: spaceGen
+        )
+    }
+
+    private func isWriteTokenCurrent(_ token: ScopedWriteToken) -> Bool {
+        guard (globalWriteGenByCategory[token.category] ?? 0) == token.globalGeneration else {
+            return false
+        }
+        if let spaceID = token.spaceID {
+            return (spaceWriteGenByCategory[token.category]?[spaceID] ?? 0) == token.spaceGeneration
+        }
+        return true
+    }
+
+    private func invalidateWrites(categories: [PersistenceWriteCategory], spaceID: UUID?) {
+        for category in categories {
+            if let spaceID {
+                spaceWriteGenByCategory[category, default: [:]][spaceID, default: 0] &+= 1
+            } else {
+                globalWriteGenByCategory[category, default: 0] &+= 1
+            }
+        }
+    }
+
     private func enqueuePersistenceWrite(
-        generation: UInt64? = nil,
+        category: PersistenceWriteCategory,
+        spaceID: UUID?,
+        token: ScopedWriteToken? = nil,
         operation: @escaping @Sendable () async throws -> Void
     ) {
-        let expectedGeneration = generation ?? clearingGeneration
+        let expectedToken = token ?? captureWriteToken(category: category, spaceID: spaceID)
+        pendingPersistenceCount += 1
         let previous = lastPersistenceTask
         let next = Task { @MainActor [weak self] in
+            defer {
+                if let self {
+                    self.pendingPersistenceCount = max(0, self.pendingPersistenceCount - 1)
+                }
+            }
             if let previous {
                 await previous.value
             }
-            guard let self, !Task.isCancelled, self.clearingGeneration == expectedGeneration else {
+            guard let self, !Task.isCancelled, self.isWriteTokenCurrent(expectedToken) else {
                 return
             }
             do {
@@ -1110,17 +1632,44 @@ public final class BrowserEngine {
                 if case .rejectedByPrivacyPolicy = storageError {
                     return
                 }
-                self.lastPersistenceError = storageError.localizedDescription
+                let message = storageError.localizedDescription
+                self.lastPersistenceError = message
+                if self.isCapturingFlushErrors {
+                    self.flushCapturedErrors.append(message)
+                }
             } catch {
-                self.lastPersistenceError = error.localizedDescription
+                let message = error.localizedDescription
+                self.lastPersistenceError = message
+                if self.isCapturingFlushErrors {
+                    self.flushCapturedErrors.append(message)
+                }
             }
         }
         lastPersistenceTask = next
     }
 
+    private func recordPreRestoreUserActivity(tabID: UUID? = nil, spaceID: UUID? = nil) {
+        let shouldTrack = (!hasCompletedInitialRestore && !sessionRestoreStatus.allowsSessionOverwrite)
+            || !storageAvailabilityState.isPersistent
+        guard shouldTrack else { return }
+        userPerformedPreRestoreActivity = true
+        if let tabID {
+            userTouchedTabIDsBeforeRestore.insert(tabID)
+        }
+        if let spaceID {
+            userSelectedSpaceBeforeRestore = spaceID
+        }
+    }
+
     private func notifyNormalSessionChanged() {
+        hasUnsavedNormalSessionChanges = true
         onSessionChanged?()
-        guard !runtime.isRunningTests, storageAvailabilityState != .initializing else { return }
+        guard !runtime.isRunningTests,
+              storageAvailabilityState.isPersistent,
+              sessionRestoreStatus.allowsSessionOverwrite
+        else {
+            return
+        }
         pendingSessionSaveTask?.cancel()
         pendingSessionSaveTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
@@ -1450,6 +1999,8 @@ public final class BrowserEngine {
             isPendingLazyLoad: isPendingLazyLoad
         )
 
+        recordPreRestoreUserActivity(tabID: created.id)
+
         if let validatedURL, !isPendingLazyLoad {
             loadValidatedURL(validatedURL, in: created.id)
         }
@@ -1534,6 +2085,7 @@ public final class BrowserEngine {
         guard let duplicated = tabStore.duplicateTab(id: targetID) else {
             return nil
         }
+        recordPreRestoreUserActivity(tabID: duplicated.id)
         if let url = duplicated.url {
             loadValidatedURL(url, in: duplicated.id)
         }
@@ -1546,6 +2098,7 @@ public final class BrowserEngine {
     public func togglePin(tabID: UUID? = nil) {
         let targetID = tabID ?? activeTabID
         guard let updated = tabStore.togglePin(tabID: targetID) else { return }
+        recordPreRestoreUserActivity(tabID: updated.id)
         if !updated.isPrivate {
             notifyNormalSessionChanged()
         }
@@ -1665,6 +2218,7 @@ public final class BrowserEngine {
         let previousSpace = activeSpaceID
         let previousActive = activeTabID
         guard tabStore.selectSpace(id: spaceID) != nil else { return }
+        recordPreRestoreUserActivity(spaceID: spaceID)
         if previousSpace != spaceID || previousActive != activeTabID {
             resetTransientTabState(dismissFindBar: true)
         }
@@ -1760,6 +2314,7 @@ public final class BrowserEngine {
     private func loadValidatedURL(_ url: URL, in tabID: UUID) {
         guard let existingTab = tabStore.tab(withID: tabID) else { return }
         let wasOnStartPage = existingTab.isStartPage
+        recordPreRestoreUserActivity(tabID: tabID)
 
         tabStore.updateTab(id: tabID) { tab in
             tab.isStartPage = false
@@ -2047,11 +2602,11 @@ public final class BrowserEngine {
         let urlString = url.absoluteString
         let cleanTitle = PrivacyBoundary.sanitizedTitle(tab.title, fallbackURL: url)
         let visitedAt = Date()
-        let expectedGen = clearingGeneration
+        let historyToken = captureWriteToken(category: .history, spaceID: spaceID)
         let refreshGen = metadataRefreshGeneration
         lastRecordedHistoryURLByTab[tab.id] = urlString
 
-        enqueuePersistenceWrite(generation: expectedGen) { [weak self] in
+        enqueuePersistenceWrite(category: .history, spaceID: spaceID, token: historyToken) { [weak self] in
             try await storage.recordHistoryVisit(
                 spaceID: spaceID,
                 url: urlString,
@@ -2060,7 +2615,7 @@ public final class BrowserEngine {
             )
             let recent = try await storage.listRecentHistory(spaceID: spaceID, limit: 100)
             await MainActor.run { [weak self] in
-                guard let self, self.clearingGeneration == expectedGen else { return }
+                guard let self, self.isWriteTokenCurrent(historyToken) else { return }
                 self.historyCacheBySpace[spaceID] = recent
                 if self.activeSpaceID == spaceID && self.metadataRefreshGeneration == refreshGen {
                     self.recentHistoryForActiveSpace = recent
@@ -2079,10 +2634,10 @@ public final class BrowserEngine {
         let storage = self.storage
         let urlString = url.absoluteString
         let cleanTitle = PrivacyBoundary.sanitizedTitle(tab.title, fallbackURL: url)
-        let expectedGen = clearingGeneration
+        let historyToken = captureWriteToken(category: .history, spaceID: spaceID)
         let refreshGen = metadataRefreshGeneration
 
-        enqueuePersistenceWrite(generation: expectedGen) { [weak self] in
+        enqueuePersistenceWrite(category: .history, spaceID: spaceID, token: historyToken) { [weak self] in
             try await storage.updateHistoryTitle(
                 spaceID: spaceID,
                 url: urlString,
@@ -2090,7 +2645,7 @@ public final class BrowserEngine {
             )
             let recent = try await storage.listRecentHistory(spaceID: spaceID, limit: 100)
             await MainActor.run { [weak self] in
-                guard let self, self.clearingGeneration == expectedGen else { return }
+                guard let self, self.isWriteTokenCurrent(historyToken) else { return }
                 self.historyCacheBySpace[spaceID] = recent
                 if self.activeSpaceID == spaceID && self.metadataRefreshGeneration == refreshGen {
                     self.recentHistoryForActiveSpace = recent
