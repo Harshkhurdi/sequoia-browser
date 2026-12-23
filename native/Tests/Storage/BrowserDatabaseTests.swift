@@ -218,8 +218,8 @@ final class BrowserDatabaseTests: XCTestCase {
         XCTAssertEqual(obsidianBookmarks.count, 1)
         XCTAssertEqual(urlQuartzBookmarks.count, 1, "URL column token must remain searchable after title UPDATE")
 
-        // DELETE bookmark by id -> zero stale FTS rows
-        try await db.deleteBookmark(id: bookmarkID)
+        // DELETE bookmark by id + spaceID -> zero stale FTS rows
+        try await db.deleteBookmark(id: bookmarkID, spaceID: engID)
         counts = try await db.ftsRowCounts()
         XCTAssertEqual(counts.bookmarks, 0)
         let remainingObsidianBookmarks = try await db.searchBookmarks(spaceID: engID, query: "Obsidian", limit: 10)
@@ -713,16 +713,35 @@ final class BrowserDatabaseTests: XCTestCase {
     // MARK: - 10. PreferencesStore Isolation & PrivacyBoundary Utilities
 
     func testPreferencesStoreIsolationAndPrivacyBoundaryUtilities() throws {
-        // Isolated PreferencesStore using hostedTest runtime
+        // Isolated PreferencesStore using hostedTest runtime (A07 & A31)
         let sessionID = UUID()
         let testRuntime = RuntimeEnvironment(
             mode: .hostedTest(sessionID: sessionID),
             identity: .expected
         )
+        let expectedFileURL = try XCTUnwrap(testRuntime.preferencesFileURL())
+        let tempRoot = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        XCTAssertTrue(
+            expectedFileURL.standardizedFileURL.path.hasPrefix(tempRoot),
+            "Isolated test preferences file must reside strictly inside temporaryDirectory"
+        )
+
+        let baselineStandardDefaultsData = UserDefaults.standard.data(forKey: PreferencesStore.settingsKey)
+        let containerPreferencesDir = FileManager.default
+            .urls(for: .libraryDirectory, in: .userDomainMask)
+            .first?
+            .appendingPathComponent("Preferences", isDirectory: true)
+        let suiteName = try XCTUnwrap(testRuntime.userDefaultsSuiteName)
+        let forbiddenSuitePlistURL = containerPreferencesDir?
+            .appendingPathComponent("\(suiteName).plist", isDirectory: false)
+
         let store = PreferencesStore(runtime: testRuntime)
         activePreferencesStores.append(store)
 
+        XCTAssertTrue(store.isIsolated)
+        XCTAssertEqual(store.fileURL, expectedFileURL)
         XCTAssertEqual(store.suiteName, "local.sequoia.browser.tests.\(sessionID.uuidString)")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expectedFileURL.path))
         XCTAssertEqual(store.loadSettings(), .default)
 
         var customSettings = BrowserSettings.default
@@ -734,7 +753,62 @@ final class BrowserDatabaseTests: XCTestCase {
         customSettings.searchProvider = SearchProviderConfig(engine: .brave)
         store.saveSettings(customSettings)
 
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: expectedFileURL.path),
+            "Isolated PreferencesStore must write JSON strictly to runtime.preferencesFileURL()"
+        )
         XCTAssertEqual(store.loadSettings(), customSettings)
+
+        // Fresh instance reading the same isolated file must observe the persisted settings.
+        let reloadedStore = PreferencesStore(runtime: testRuntime)
+        XCTAssertEqual(reloadedStore.loadSettings(), customSettings)
+
+        // Verify UserDefaults.standard was NEVER modified and no suite plist leaked into container Preferences/.
+        XCTAssertEqual(
+            UserDefaults.standard.data(forKey: PreferencesStore.settingsKey),
+            baselineStandardDefaultsData,
+            "Hosted test PreferencesStore must never mutate UserDefaults.standard"
+        )
+        if let forbiddenSuitePlistURL {
+            XCTAssertFalse(
+                FileManager.default.fileExists(atPath: forbiddenSuitePlistURL.path),
+                "Hosted test PreferencesStore must never create suite .plist files in container Preferences/"
+            )
+        }
+
+        // Verify removeIsolatedSuite deletes the isolated JSON file cleanly.
+        store.removeIsolatedSuite()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expectedFileURL.path))
+        XCTAssertEqual(store.loadSettings(), .default)
+
+        // Verify explicit init(fileURL:) and legacy init(suiteName:) also remain strictly file-isolated.
+        let explicitFileURL = tempRootURL.appendingPathComponent("explicit-prefs.json", isDirectory: false)
+        let explicitStore = PreferencesStore(fileURL: explicitFileURL)
+        activePreferencesStores.append(explicitStore)
+        XCTAssertNil(explicitStore.suiteName)
+        XCTAssertEqual(explicitStore.fileURL, explicitFileURL)
+        explicitStore.saveSettings(customSettings)
+        XCTAssertEqual(explicitStore.loadSettings(), customSettings)
+        explicitStore.removeIsolatedSuite()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: explicitFileURL.path))
+
+        let legacySuiteName = "local.sequoia.browser.legacy.\(UUID().uuidString)"
+        let legacyStore = PreferencesStore(suiteName: legacySuiteName)
+        activePreferencesStores.append(legacyStore)
+        let legacyFileURL = try XCTUnwrap(legacyStore.fileURL)
+        XCTAssertTrue(legacyFileURL.standardizedFileURL.path.hasPrefix(tempRoot))
+        legacyStore.saveSettings(customSettings)
+        XCTAssertEqual(legacyStore.loadSettings(), customSettings)
+        if let containerPreferencesDir {
+            let legacyPlist = containerPreferencesDir.appendingPathComponent("\(legacySuiteName).plist")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: legacyPlist.path))
+        }
+        legacyStore.removeIsolatedSuite()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyFileURL.path))
+        XCTAssertEqual(
+            UserDefaults.standard.data(forKey: PreferencesStore.settingsKey),
+            baselineStandardDefaultsData
+        )
 
         // PrivacyBoundary identity checks
         XCTAssertTrue(PrivacyBoundary.isEligibleForPersistence(identity: .space(BrowserSpace.engineeringID)))
@@ -752,7 +826,7 @@ final class BrowserDatabaseTests: XCTestCase {
         XCTAssertTrue(PrivacyBoundary.isEligibleForPersistence(url: URL(string: "https://example.org/issues?video=1#reader")))
         XCTAssertTrue(PrivacyBoundary.isEligibleForSharedPin(url: URL(string: "https://github.com/Harshkhurdi/browser-")))
 
-        // Download filename sanitization
+        // Download filename sanitization (A26 authoritative sanitizer)
         XCTAssertEqual(PrivacyBoundary.sanitizeDownloadFilename("../../evil.txt"), "evil.txt")
         XCTAssertEqual(PrivacyBoundary.sanitizeDownloadFilename("C:\\Windows\\System32\\bad.exe"), "bad.exe")
         XCTAssertEqual(PrivacyBoundary.sanitizeDownloadFilename("folder:nested/report.pdf"), "report.pdf")
@@ -761,11 +835,43 @@ final class BrowserDatabaseTests: XCTestCase {
         XCTAssertEqual(PrivacyBoundary.sanitizeDownloadFilename(".hidden-file"), "hidden-file")
         XCTAssertEqual(PrivacyBoundary.sanitizeDownloadFilename("invoice\u{202E}fdp.exe"), "invoicefdp.exe")
         XCTAssertEqual(PrivacyBoundary.sanitizeDownloadFilename("safe\0name.txt"), "safename.txt")
+        XCTAssertEqual(PrivacyBoundary.sanitizeDownloadFilename("bad?name*with\"chars<and>|pipe.txt"), "badnamewithcharsandpipe.txt")
+        XCTAssertEqual(PrivacyBoundary.sanitizeDownloadFilename("? * \" < > |"), "download")
 
-        let longFilename = String(repeating: "a", count: 260) + ".pdf"
+        let longFilename = String(repeating: "a", count: 250) + ".pdf"
         let sanitizedLong = PrivacyBoundary.sanitizeDownloadFilename(longFilename)
         XCTAssertLessThanOrEqual(sanitizedLong.count, PrivacyBoundary.maxFilenameLength)
         XCTAssertTrue(sanitizedLong.hasSuffix(".pdf"))
+
+        // A58: Custom search template validation in PreferencesStore
+        let templateStoreURL = tempRootURL.appendingPathComponent("search-template-prefs.json", isDirectory: false)
+        let templateStore = PreferencesStore(fileURL: templateStoreURL)
+        activePreferencesStores.append(templateStore)
+
+        let invalidTemplates = [
+            "http://insecure.example.org/?q={query}",
+            "javascript:alert('{query}')",
+            "https://user:pass@example.org/?q={query}",
+            "https://missing-placeholder.example.org/?q=test",
+            "   ",
+        ]
+        for invalid in invalidTemplates {
+            var badSettings = BrowserSettings.default
+            badSettings.searchProvider = SearchProviderConfig(engine: .custom, customTemplate: invalid)
+            templateStore.saveSettings(badSettings)
+            let loaded = templateStore.loadSettings()
+            XCTAssertEqual(loaded.searchProvider.engine, .duckDuckGo, "Invalid custom template must fall back to DuckDuckGo: \(invalid)")
+            XCTAssertNil(loaded.searchProvider.customTemplate)
+        }
+
+        var validCustomSettings = BrowserSettings.default
+        validCustomSettings.searchProvider = SearchProviderConfig(
+            engine: .custom,
+            customTemplate: "https://search.example.org/query?q={query}"
+        )
+        templateStore.saveSettings(validCustomSettings)
+        XCTAssertEqual(templateStore.loadSettings().searchProvider, validCustomSettings.searchProvider)
+        templateStore.removeIsolatedSuite()
 
         // Collision-free download destination resolution
         let desired = tempRootURL.appendingPathComponent("archive.zip")
@@ -780,7 +886,7 @@ final class BrowserDatabaseTests: XCTestCase {
         XCTAssertEqual(secondCollision.lastPathComponent, "archive (2).zip")
     }
 
-    // MARK: - 11. FTS5 Search Performance Benchmark (100 Queries over 1,000+ History & 200 Bookmarks)
+    // MARK: - 11. Full FTS5 Search Performance Benchmark (A32: 10,000 History + 1,000 Bookmarks + 100 Queries)
 
     func testFTS5SearchBenchmarkMedianLatencyUnderTenMilliseconds() async throws {
         let db = try BrowserDatabase(databaseURL: makeDatabaseURL(name: "benchmark.sqlite"))
@@ -792,11 +898,11 @@ final class BrowserDatabaseTests: XCTestCase {
             "architecture", "concurrency", "sandbox", "typography", "security",
         ]
 
-        // Bulk-seed 1,200 history rows and 220 bookmarks inside a single transaction + FTS rebuild.
+        // Bulk-seed 10,000 history rows and 1,000 bookmarks inside a single transaction + FTS rebuild.
         try await db.executeTestWrite { rawDB in
             let baseTime = 1_700_000_000.0
-            for i in 0..<1_200 {
-                let space = i < 1_000 ? engID : designID
+            for i in 0..<10_000 {
+                let space = i < 8_000 ? engID : designID
                 let topic = topics[i % topics.count]
                 let url = "https://bench.example.org/\(topic)/article-\(i)"
                 let title = "Sequoia \(topic.capitalized) Guide #\(i)"
@@ -808,8 +914,8 @@ final class BrowserDatabaseTests: XCTestCase {
                     arguments: [space.uuidString, url, title, (i % 5) + 1, baseTime + Double(i)]
                 )
             }
-            for i in 0..<220 {
-                let space = i < 200 ? engID : designID
+            for i in 0..<1_000 {
+                let space = i < 800 ? engID : designID
                 let topic = topics[i % topics.count]
                 let url = "https://docs.example.org/\(topic)/ref-\(i)"
                 let title = "Reference \(topic.capitalized) Spec #\(i)"
@@ -825,8 +931,8 @@ final class BrowserDatabaseTests: XCTestCase {
         try await db.rebuildFTSIndexes()
 
         let counts = try await db.ftsRowCounts()
-        XCTAssertEqual(counts.history, 1_200)
-        XCTAssertEqual(counts.bookmarks, 220)
+        XCTAssertEqual(counts.history, 10_000)
+        XCTAssertEqual(counts.bookmarks, 1_000)
 
         let queries = [
             "swift", "webkit", "sqlite", "perf", "vibran",
@@ -835,33 +941,734 @@ final class BrowserDatabaseTests: XCTestCase {
 
         // Warm up reader pool connection once before timing.
         _ = try await db.searchHistory(spaceID: engID, query: "swift", limit: 10)
+        _ = try await db.searchBookmarks(spaceID: engID, query: "swift", limit: 10)
 
         let clock = ContinuousClock()
-        var latenciesMs: [Double] = []
-        latenciesMs.reserveCapacity(100)
+        var sqlOnlyLatenciesMs: [Double] = []
+        var fullDecodedLatenciesMs: [Double] = []
+        sqlOnlyLatenciesMs.reserveCapacity(100)
+        fullDecodedLatenciesMs.reserveCapacity(100)
 
         for index in 0..<100 {
             let query = queries[index % queries.count]
-            let elapsed = try await clock.measure {
+            let matchExpr = try XCTUnwrap(FTSQueryBuilder.buildMatchExpression(for: query))
+
+            // 1. Measure raw SQLite FTS5 SQL execution (history + bookmark MATCH without model decoding).
+            let sqlElapsed = try await clock.measure {
+                let hitCount = try await db.executeTestRead { rawDB in
+                    let hRows = try Row.fetchAll(
+                        rawDB,
+                        sql: """
+                        SELECT h.id, h.spaceId, h.url, h.title, h.visitCount, h.lastVisitedAt
+                        FROM history_fts
+                        JOIN history_entries h ON h.id = history_fts.rowid
+                        WHERE history_fts MATCH ? AND h.spaceId = ?
+                        ORDER BY bm25(history_fts), h.lastVisitedAt DESC
+                        LIMIT 10
+                        """,
+                        arguments: [matchExpr, engID.uuidString]
+                    )
+                    let bRows = try Row.fetchAll(
+                        rawDB,
+                        sql: """
+                        SELECT b.id, b.spaceId, b.title, b.url, b.isStartFavorite, b.sortOrder, b.createdAt
+                        FROM bookmark_fts
+                        JOIN bookmarks b ON b.id = bookmark_fts.rowid
+                        WHERE bookmark_fts MATCH ? AND b.spaceId = ?
+                        ORDER BY bm25(bookmark_fts), b.isStartFavorite DESC, b.sortOrder ASC, b.createdAt DESC
+                        LIMIT 10
+                        """,
+                        arguments: [matchExpr, engID.uuidString]
+                    )
+                    return hRows.count + bRows.count
+                }
+                XCTAssertGreaterThan(hitCount, 0)
+            }
+            let sqlMs = Double(sqlElapsed.components.seconds) * 1_000.0
+                + Double(sqlElapsed.components.attoseconds) / 1_000_000_000_000_000.0
+            sqlOnlyLatenciesMs.append(sqlMs)
+
+            // 2. Measure full end-to-end API (FTSQueryBuilder + SQLite FTS5 + Swift record decoding).
+            let fullElapsed = try await clock.measure {
                 let historyResults = try await db.searchHistory(spaceID: engID, query: query, limit: 10)
                 let bookmarkResults = try await db.searchBookmarks(spaceID: engID, query: query, limit: 10)
                 XCTAssertFalse(historyResults.isEmpty)
                 XCTAssertFalse(bookmarkResults.isEmpty)
             }
-            let ms = Double(elapsed.components.seconds) * 1_000.0
-                + Double(elapsed.components.attoseconds) / 1_000_000_000_000_000.0
-            latenciesMs.append(ms)
+            let fullMs = Double(fullElapsed.components.seconds) * 1_000.0
+                + Double(fullElapsed.components.attoseconds) / 1_000_000_000_000_000.0
+            fullDecodedLatenciesMs.append(fullMs)
         }
 
-        let sorted = latenciesMs.sorted()
-        let medianMs = sorted[sorted.count / 2]
-        let p95Ms = sorted[Int(Double(sorted.count) * 0.95)]
+        let sortedSQL = sqlOnlyLatenciesMs.sorted()
+        let sqlMedianMs = sortedSQL[sortedSQL.count / 2]
+        let sqlP95Ms = sortedSQL[Int(Double(sortedSQL.count) * 0.95)]
+
+        let sortedFull = fullDecodedLatenciesMs.sorted()
+        let fullMedianMs = sortedFull[sortedFull.count / 2]
+        let fullP95Ms = sortedFull[Int(Double(sortedFull.count) * 0.95)]
+
+        print(
+            String(
+                format: "[BENCHMARK A32] 10k history + 1k bookmarks (100 queries): sqlOnly median=%.2fms p95=%.2fms | fullDecoded median=%.2fms p95=%.2fms",
+                sqlMedianMs,
+                sqlP95Ms,
+                fullMedianMs,
+                fullP95Ms
+            )
+        )
 
         XCTAssertLessThan(
-            medianMs,
+            sqlMedianMs,
             10.0,
-            "Expected median FTS5 query latency < 10ms, observed median=\(String(format: "%.2f", medianMs))ms p95=\(String(format: "%.2f", p95Ms))ms"
+            "Expected median raw FTS5 SQL latency < 10ms, observed median=\(String(format: "%.2f", sqlMedianMs))ms p95=\(String(format: "%.2f", sqlP95Ms))ms"
         )
+        XCTAssertLessThan(
+            fullMedianMs,
+            10.0,
+            "Expected median decoded FTS5 query latency < 10ms, observed median=\(String(format: "%.2f", fullMedianMs))ms p95=\(String(format: "%.2f", fullP95Ms))ms"
+        )
+        try await db.close()
+    }
+
+    private func assertOpenOrRecoverFailsWithBusyLock(at lockedDBURL: URL) throws {
+        let lockQueue = try DatabaseQueue(path: lockedDBURL.path)
+        let lockAcquired = DispatchSemaphore(value: 0)
+        let releaseLock = DispatchSemaphore(value: 0)
+        let lockReleased = DispatchSemaphore(value: 0)
+
+        let holderThread = Thread {
+            defer { lockReleased.signal() }
+            try? lockQueue.writeWithoutTransaction { rawDB in
+                try rawDB.execute(sql: "BEGIN EXCLUSIVE TRANSACTION")
+                lockAcquired.signal()
+                releaseLock.wait()
+                try rawDB.execute(sql: "ROLLBACK")
+            }
+        }
+        holderThread.start()
+        lockAcquired.wait()
+
+        do {
+            _ = try BrowserDatabase.openOrRecover(at: lockedDBURL, busyTimeoutMs: 120)
+            releaseLock.signal()
+            lockReleased.wait()
+            try lockQueue.close()
+            XCTFail("Expected busy/locked error while exclusive transaction is held")
+        } catch {
+            releaseLock.signal()
+            lockReleased.wait()
+            try lockQueue.close()
+            XCTAssertEqual(
+                BrowserDatabase.classifyOpenFailure(error),
+                .busyOrLocked,
+                "Exclusively locked DB must classify as .busyOrLocked, not corruption"
+            )
+        }
+    }
+
+    // MARK: - 12. A01: Non-Corruption Errors Never Move Healthy Databases
+
+    func testNonCorruptionErrorsNeverMoveHealthyDatabase() async throws {
+        // Case 1: Busy / exclusively locked DB must classify as .busyOrLocked and leave DB untouched.
+        let lockedDBURL = makeDatabaseURL(name: "locked-healthy.sqlite")
+        do {
+            let db = try BrowserDatabase(databaseURL: lockedDBURL)
+            try await db.recordHistoryVisit(
+                spaceID: BrowserSpace.engineeringID,
+                url: "https://healthy.example.org/locked",
+                title: "Healthy Locked Entry",
+                visitedAt: Date()
+            )
+            try await db.close()
+        }
+
+        try assertOpenOrRecoverFailsWithBusyLock(at: lockedDBURL)
+
+        let entriesAfterLock = try FileManager.default.contentsOfDirectory(atPath: tempRootURL.path)
+        XCTAssertFalse(
+            entriesAfterLock.contains { $0.contains(".corrupt-") },
+            "Locked DB must NEVER be moved to a .corrupt- backup"
+        )
+
+        let reopenedAfterLock = try BrowserDatabase.openOrRecover(at: lockedDBURL)
+        let lockNotice = await reopenedAfterLock.recoveryNotice
+        XCTAssertNil(lockNotice)
+        let lockedRows = try await reopenedAfterLock.listRecentHistory(spaceID: BrowserSpace.engineeringID, limit: 10)
+        XCTAssertEqual(lockedRows.count, 1)
+        XCTAssertEqual(lockedRows.first?.title, "Healthy Locked Entry")
+        try await reopenedAfterLock.close()
+
+        // Case 2: Permission / read-only file must classify as .permissionOrReadOnly and leave DB untouched.
+        let roDir = tempRootURL.appendingPathComponent("ro-db-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        let roDBURL = roDir.appendingPathComponent("healthy-ro.sqlite", isDirectory: false)
+        do {
+            let db = try BrowserDatabase(databaseURL: roDBURL)
+            try await db.recordHistoryVisit(
+                spaceID: BrowserSpace.engineeringID,
+                url: "https://healthy.example.org/readonly",
+                title: "Healthy ReadOnly Entry",
+                visitedAt: Date()
+            )
+            try await db.close()
+        }
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: roDBURL.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: roDBURL.path)
+        }
+
+        do {
+            _ = try BrowserDatabase.openOrRecover(at: roDBURL, busyTimeoutMs: 120)
+            XCTFail("Expected permission error for unreadable database file")
+        } catch {
+            XCTAssertEqual(
+                BrowserDatabase.classifyOpenFailure(error),
+                .permissionOrReadOnly,
+                "Permission error must classify as .permissionOrReadOnly, not corruption"
+            )
+        }
+
+        let roEntries = try FileManager.default.contentsOfDirectory(atPath: roDir.path)
+        XCTAssertFalse(
+            roEntries.contains { $0.contains(".corrupt-") },
+            "Unreadable healthy DB must NEVER be moved to a .corrupt- backup"
+        )
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: roDBURL.path)
+        let reopenedAfterRO = try BrowserDatabase.openOrRecover(at: roDBURL)
+        let roNotice = await reopenedAfterRO.recoveryNotice
+        XCTAssertNil(roNotice)
+        let roRows = try await reopenedAfterRO.listRecentHistory(spaceID: BrowserSpace.engineeringID, limit: 10)
+        XCTAssertEqual(roRows.count, 1)
+        XCTAssertEqual(roRows.first?.title, "Healthy ReadOnly Entry")
+        try await reopenedAfterRO.close()
+    }
+
+    // MARK: - 13. A02: Backup SHA-256 Verification & Sidecar Rollback on Failure
+
+    func testBackupIntegritySHA256AndSidecarRollbackOnFailure() throws {
+        let dbURL = makeDatabaseURL(name: "backup-rollback.sqlite")
+        let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
+        let shmURL = URL(fileURLWithPath: dbURL.path + "-shm")
+
+        let dbPayload = Data("CORRUPT-MAIN-DATABASE-BYTES-A02".utf8)
+        let walPayload = Data("CORRUPT-WAL-SIDECAR-BYTES-A02".utf8)
+        let shmPayload = Data("CORRUPT-SHM-SIDECAR-BYTES-A02".utf8)
+        try dbPayload.write(to: dbURL)
+        try walPayload.write(to: walURL)
+        try shmPayload.write(to: shmURL)
+
+        let (origDBSize, origDBHash) = try BrowserDatabase.sha256AndByteCount(of: dbURL)
+        let (origWALSize, origWALHash) = try BrowserDatabase.sha256AndByteCount(of: walURL)
+        let (origSHMSize, origSHMHash) = try BrowserDatabase.sha256AndByteCount(of: shmURL)
+
+        // Inject a failure during `-shm` backup AFTER main DB and `-wal` already moved -> must roll back cleanly.
+        struct SimulatedSidecarFailure: Error {}
+        do {
+            _ = try BrowserDatabase.preserveCorruptDatabase(
+                at: dbURL,
+                onBeforeSidecarBackup: { suffix in
+                    if suffix == "-shm" {
+                        throw SimulatedSidecarFailure()
+                    }
+                }
+            )
+            XCTFail("Expected backup to fail when sidecar backup fails")
+        } catch let error as BrowserDatabaseError {
+            XCTAssertEqual(error.failureKind, .backupFailed)
+        }
+
+        // Original main DB, -wal, and -shm must all be back at their original paths with identical SHA-256 digests.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dbURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: walURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: shmURL.path))
+        let (restoredDBSize, restoredDBHash) = try BrowserDatabase.sha256AndByteCount(of: dbURL)
+        let (restoredWALSize, restoredWALHash) = try BrowserDatabase.sha256AndByteCount(of: walURL)
+        let (restoredSHMSize, restoredSHMHash) = try BrowserDatabase.sha256AndByteCount(of: shmURL)
+        XCTAssertEqual(restoredDBSize, origDBSize)
+        XCTAssertEqual(restoredDBHash, origDBHash)
+        XCTAssertEqual(restoredWALSize, origWALSize)
+        XCTAssertEqual(restoredWALHash, origWALHash)
+        XCTAssertEqual(restoredSHMSize, origSHMSize)
+        XCTAssertEqual(restoredSHMHash, origSHMHash)
+
+        // Normal backup without injected error moves all three files cleanly and leaves zero stale sidecars.
+        let backupURL = try BrowserDatabase.preserveCorruptDatabase(at: dbURL)
+        let backupWALURL = URL(fileURLWithPath: backupURL.path + "-wal")
+        let backupSHMURL = URL(fileURLWithPath: backupURL.path + "-shm")
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dbURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: walURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: shmURL.path))
+
+        let (_, backedUpDBHash) = try BrowserDatabase.sha256AndByteCount(of: backupURL)
+        let (_, backedUpWALHash) = try BrowserDatabase.sha256AndByteCount(of: backupWALURL)
+        let (_, backedUpSHMHash) = try BrowserDatabase.sha256AndByteCount(of: backupSHMURL)
+        XCTAssertEqual(backedUpDBHash, origDBHash)
+        XCTAssertEqual(backedUpWALHash, origWALHash)
+        XCTAssertEqual(backedUpSHMHash, origSHMHash)
+    }
+
+    // MARK: - 14. A03 & A30: ManagedBrowserStorage Degraded State & Retry Recovery
+
+    func testManagedBrowserStorageDegradedStateAndRetryRecovery() async throws {
+        let lockedDir = tempRootURL.appendingPathComponent("managed-unwritable", isDirectory: true)
+        try FileManager.default.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: lockedDir.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedDir.path)
+        }
+
+        let targetDBURL = lockedDir.appendingPathComponent("sequoia.sqlite", isDirectory: false)
+        let managed = ManagedBrowserStorage(databaseURL: targetDBURL, busyTimeoutMs: 120)
+
+        // Synchronous init performs ZERO I/O; initial state must be .initializing.
+        let initialState = await managed.availabilityState
+        XCTAssertEqual(initialState, .initializing)
+        XCTAssertFalse(initialState.isPersistent)
+
+        // First initialization against unwritable directory enters .degradedTemporary.
+        let degradedState = await managed.initializeStorageIfNeeded()
+        if case .degradedTemporary(let kind, let reason, let canRetry) = degradedState {
+            XCTAssertEqual(kind, .permissionOrReadOnly)
+            XCTAssertFalse(reason.isEmpty)
+            XCTAssertTrue(canRetry)
+        } else {
+            XCTFail("Expected .degradedTemporary state, observed \(degradedState)")
+        }
+
+        // Operations in degraded state MUST throw StorageRuntimeError.unavailable (never silent fake success).
+        do {
+            try await managed.recordHistoryVisit(
+                spaceID: BrowserSpace.engineeringID,
+                url: "https://example.org/degraded",
+                title: "Should Fail",
+                visitedAt: Date()
+            )
+            XCTFail("Expected StorageRuntimeError.unavailable while storage is degraded")
+        } catch let error as StorageRuntimeError {
+            if case .unavailable = error {
+                // Expected.
+            } else {
+                XCTFail("Expected .unavailable error, got \(error)")
+            }
+        }
+
+        // Restore write permission and retry -> recovers to .ready and persists cleanly.
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedDir.path)
+        let recoveredState = await managed.retryStorageInitialization()
+        XCTAssertEqual(recoveredState, .ready)
+        XCTAssertTrue(recoveredState.isPersistent)
+
+        try await managed.recordHistoryVisit(
+            spaceID: BrowserSpace.engineeringID,
+            url: "https://example.org/recovered",
+            title: "Recovered Write",
+            visitedAt: Date()
+        )
+        let hits = try await managed.searchHistory(
+            spaceID: BrowserSpace.engineeringID,
+            query: "Recovered",
+            limit: 5
+        )
+        XCTAssertEqual(hits.count, 1)
+        try await managed.close()
+    }
+
+    // MARK: - 15. A05: Scoped Data Clearing Preserves Bookmarks & Tabs by Default
+
+    func testScopedDataClearingPreservesBookmarksAndTabsByDefault() async throws {
+        let db = try BrowserDatabase(databaseURL: makeDatabaseURL(name: "scoped-clear.sqlite"))
+        let engID = BrowserSpace.engineeringID
+        let designID = BrowserSpace.designID
+
+        try await db.recordHistoryVisit(spaceID: engID, url: "https://example.org/h1", title: "History One", visitedAt: Date())
+        try await db.recordHistoryVisit(spaceID: designID, url: "https://example.org/h2", title: "History Two", visitedAt: Date())
+        try await db.upsertDownload(DownloadRecord(spaceID: engID, filename: "file1.zip", state: .completed))
+        _ = try await db.upsertBookmark(BookmarkRecord(spaceID: engID, title: "Saved Engineering Bookmark", url: "https://example.org/bm1"))
+        _ = try await db.upsertBookmark(BookmarkRecord(spaceID: designID, title: "Saved Design Bookmark", url: "https://example.org/bm2"))
+
+        var engSlots = FavoriteSlot.emptySlots(for: engID, count: 6)
+        engSlots[0] = FavoriteSlot(slotIndex: 0, spaceID: engID, title: "Start Fav", url: "https://example.org/fav1")
+        try await db.saveStartFavorites(spaceID: engID, slots: engSlots)
+
+        let pin = GlobalPin(id: UUID(), url: "https://swift.org/", title: "Swift", sortOrder: 0)
+        let engTab = SavedTabRecord(id: UUID(), spaceID: engID, pinID: pin.id, isPinned: true, title: "Swift", url: "https://swift.org/", sortOrder: 0)
+        let designTab = SavedTabRecord(id: UUID(), spaceID: designID, isPinned: false, title: "Design Tab", url: "https://example.org/design", sortOrder: 0)
+        try await db.saveSessionSnapshot(
+            SessionSnapshot(
+                spaces: BrowserSpace.defaultSeeds,
+                globalPins: [pin],
+                savedTabs: [engTab, designTab],
+                selectedTabBySpace: [engID: engTab.id, designID: designTab.id],
+                activeSpaceID: engID
+            )
+        )
+
+        // Default DataClearingScope clears history & downloads while PRESERVING bookmarks, favorites, tabs, and pins.
+        try await db.clearAllNormalData(scope: DataClearingScope())
+
+        let afterDefaultCounts = try await db.ftsRowCounts()
+        XCTAssertEqual(afterDefaultCounts.history, 0)
+        XCTAssertEqual(afterDefaultCounts.bookmarks, 3, "Default scope must preserve bookmarks and Start Page favorites")
+
+        let downloadsAfterDefault = try await db.listDownloads(spaceID: engID)
+        XCTAssertTrue(downloadsAfterDefault.isEmpty)
+
+        let preservedBookmarks = try await db.listBookmarks(spaceID: engID)
+        XCTAssertEqual(preservedBookmarks.count, 2)
+        let preservedFavs = try await db.listStartFavorites(spaceID: engID)
+        XCTAssertEqual(preservedFavs.count, 1)
+        let preservedSnapshot = try await db.loadSessionSnapshot()
+        XCTAssertNotNil(preservedSnapshot)
+        XCTAssertEqual(preservedSnapshot?.savedTabs.count, 2)
+        XCTAssertEqual(preservedSnapshot?.globalPins.count, 1)
+
+        // Opt-in Space-scoped clearing of bookmarks & tabs removes ONLY Engineering's data.
+        try await db.clearSpaceData(
+            spaceID: engID,
+            scope: DataClearingScope(
+                clearHistory: false,
+                clearSiteData: false,
+                clearDownloads: false,
+                clearBookmarksAndFavorites: true,
+                clearSavedTabsAndPins: true
+            )
+        )
+        let engBookmarksAfterSpaceClear = try await db.listBookmarks(spaceID: engID)
+        let designBookmarksAfterSpaceClear = try await db.listBookmarks(spaceID: designID)
+        XCTAssertTrue(engBookmarksAfterSpaceClear.isEmpty)
+        XCTAssertEqual(designBookmarksAfterSpaceClear.count, 1)
+        let countsAfterSpaceClear = try await db.ftsRowCounts()
+        XCTAssertEqual(countsAfterSpaceClear.bookmarks, 1)
+
+        // Opt-in full clearAllNormalData clears everything cleanly including FTS.
+        try await db.clearAllNormalData(
+            scope: DataClearingScope(
+                clearHistory: true,
+                clearSiteData: true,
+                clearDownloads: true,
+                clearBookmarksAndFavorites: true,
+                clearSavedTabsAndPins: true
+            )
+        )
+        let finalCounts = try await db.ftsRowCounts()
+        XCTAssertEqual(finalCounts.history, 0)
+        XCTAssertEqual(finalCounts.bookmarks, 0)
+        let finalSnapshot = try await db.loadSessionSnapshot()
+        XCTAssertNil(finalSnapshot)
+        try await db.close()
+    }
+
+    // MARK: - 16. A06 & A45: Auth-Secret URL & JWT Title Blocking (While Public Google URLs Work)
+
+    func testAuthSecretURLsAndJWTTitlesBlockedWhilePublicGoogleURLsAllowed() async throws {
+        // Public Google URLs must remain fully persistable.
+        let allowedPublicURLs = [
+            "https://mail.google.com/mail/u/0/",
+            "https://drive.google.com/drive/my-drive",
+            "https://docs.google.com/document/d/1AbCdEfG/edit",
+            "https://calendar.google.com/",
+            "https://youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://gemini.google.com/app",
+            "https://accounts.google.com/",
+        ]
+        for urlString in allowedPublicURLs {
+            XCTAssertTrue(
+                PrivacyBoundary.isEligibleForPersistence(urlString: urlString),
+                "Ordinary public URL must be persistable: \(urlString)"
+            )
+            XCTAssertTrue(PrivacyBoundary.isSafeForExternalBrowserHandoff(url: URL(string: urlString)))
+        }
+
+        // Transient OAuth/SSO callback secrets must be rejected everywhere.
+        let blockedAuthURLs = [
+            "https://app.example.org/cb?code=CANARY_CODE_999",
+            "https://app.example.org/#access_token=CANARY_ACCESS_TOKEN",
+            "https://app.example.org/oauth/callback?state=CANARY_STATE",
+            "https://accounts.google.com/signin/oauth/consent?state=xyz&authuser=0",
+            "https://app.example.org/sso?samlresponse=CANARY_SAML",
+            "https://app.example.org/login?auth_code=CANARY_AUTH",
+            "https://app.example.org/session?sid=CANARY_SID",
+        ]
+        for urlString in blockedAuthURLs {
+            XCTAssertFalse(
+                PrivacyBoundary.isEligibleForPersistence(urlString: urlString),
+                "Auth-secret callback URL must NEVER be persistable: \(urlString)"
+            )
+            XCTAssertFalse(PrivacyBoundary.isSafeForExternalBrowserHandoff(url: URL(string: urlString)))
+        }
+
+        // A48 external handoff also refuses disallowed schemes & credentials.
+        XCTAssertFalse(PrivacyBoundary.isSafeForExternalBrowserHandoff(url: URL(string: "javascript:alert(1)")))
+        XCTAssertFalse(PrivacyBoundary.isSafeForExternalBrowserHandoff(url: URL(string: "file:///etc/passwd")))
+        XCTAssertFalse(PrivacyBoundary.isSafeForExternalBrowserHandoff(url: URL(string: "https://user:pass@example.org/")))
+
+        // Sensitive title detection & sanitization
+        let jwtTitle = "Auth eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature"
+        XCTAssertTrue(PrivacyBoundary.isSensitiveAuthTitle(jwtTitle))
+        XCTAssertTrue(PrivacyBoundary.isSensitiveAuthTitle("Bearer secret_token_1234567890"))
+        XCTAssertTrue(PrivacyBoundary.isSensitiveAuthTitle("Callback access_token=CANARY"))
+        XCTAssertEqual(
+            PrivacyBoundary.sanitizedTitle(jwtTitle, fallbackURL: URL(string: "https://mail.google.com/mail/u/0/")),
+            "mail.google.com"
+        )
+
+        // Download origin sanitization (strictly scheme://host[:port], strips path/query/fragment)
+        XCTAssertEqual(
+            PrivacyBoundary.sanitizedDownloadOrigin(from: URL(string: "https://files.example.org:443/path/dl.zip?token=CANARY#frag")),
+            "https://files.example.org"
+        )
+        XCTAssertEqual(
+            PrivacyBoundary.sanitizedDownloadOrigin(from: URL(string: "http://127.0.0.1:8766/dl?code=CANARY")),
+            "http://127.0.0.1:8766"
+        )
+        XCTAssertNil(PrivacyBoundary.sanitizedDownloadOrigin(from: URL(string: "https://user:pass@files.example.org/dl.zip")))
+        XCTAssertNil(PrivacyBoundary.sanitizedDownloadOrigin(from: URL(string: "file:///tmp/dl.zip")))
+
+        // Verify BrowserDatabase enforces guards across bookmarks, favorites, history, and saved tabs.
+        let db = try BrowserDatabase(databaseURL: makeDatabaseURL(name: "auth-guard.sqlite"))
+        let engID = BrowserSpace.engineeringID
+
+        // Bookmarking an auth-callback URL must throw StorageRuntimeError.rejectedByPrivacyPolicy.
+        do {
+            _ = try await db.upsertBookmark(
+                BookmarkRecord(
+                    spaceID: engID,
+                    title: "Leaked Callback",
+                    url: "https://app.example.org/cb?code=CANARY_CODE"
+                )
+            )
+            XCTFail("Expected auth-secret bookmark to be rejected")
+        } catch let error as StorageRuntimeError {
+            if case .rejectedByPrivacyPolicy = error {
+                // Expected.
+            } else {
+                XCTFail("Unexpected StorageRuntimeError: \(error)")
+            }
+        }
+
+        // Bookmarking public Gmail with a leaked JWT title succeeds and sanitizes the title!
+        let gmailBM = try await db.upsertBookmark(
+            BookmarkRecord(
+                spaceID: engID,
+                title: jwtTitle,
+                url: "https://mail.google.com/mail/u/0/"
+            )
+        )
+        XCTAssertEqual(gmailBM.title, "mail.google.com")
+        let jwtBookmarkHits = try await db.searchBookmarks(spaceID: engID, query: "eyJhbGci", limit: 10)
+        XCTAssertTrue(jwtBookmarkHits.isEmpty, "JWT secret must never enter bookmark_fts")
+
+        // History with auth-callback URL is dropped; history with JWT title sanitizes title.
+        try await db.recordHistoryVisit(
+            spaceID: engID,
+            url: "https://app.example.org/#access_token=CANARY_TOKEN",
+            title: "OAuth Redirect",
+            visitedAt: Date()
+        )
+        try await db.recordHistoryVisit(
+            spaceID: engID,
+            url: "https://drive.google.com/drive/my-drive",
+            title: jwtTitle,
+            visitedAt: Date()
+        )
+        let recentHistory = try await db.listRecentHistory(spaceID: engID, limit: 10)
+        XCTAssertEqual(recentHistory.count, 1)
+        XCTAssertEqual(recentHistory.first?.url, "https://drive.google.com/drive/my-drive")
+        XCTAssertEqual(recentHistory.first?.title, "drive.google.com")
+        let jwtHistoryHits = try await db.searchHistory(spaceID: engID, query: "eyJhbGci", limit: 10)
+        XCTAssertTrue(jwtHistoryHits.isEmpty, "JWT secret must never enter history_fts")
+
+        // Start favorites skip auth-callback URLs while preserving clean URLs.
+        var slots = FavoriteSlot.emptySlots(for: engID, count: 6)
+        slots[0] = FavoriteSlot(slotIndex: 0, spaceID: engID, title: "Bad", url: "https://app.example.org/oauth/callback?state=xyz")
+        slots[1] = FavoriteSlot(slotIndex: 1, spaceID: engID, title: "Drive", url: "https://drive.google.com/drive/my-drive")
+        try await db.saveStartFavorites(spaceID: engID, slots: slots)
+        let favs = try await db.listStartFavorites(spaceID: engID)
+        XCTAssertEqual(favs.count, 1)
+        XCTAssertEqual(favs.first?.url, "https://drive.google.com/drive/my-drive")
+
+        // Session snapshot strips auth-callback tab URLs and rejects auth-callback pins.
+        let badTab = SavedTabRecord(
+            id: UUID(),
+            spaceID: engID,
+            title: "Callback CANARY",
+            url: "https://app.example.org/cb?code=CANARY_CODE",
+            sortOrder: 0
+        )
+        let goodTab = SavedTabRecord(
+            id: UUID(),
+            spaceID: engID,
+            title: jwtTitle,
+            url: "https://mail.google.com/mail/u/0/",
+            sortOrder: 1
+        )
+        try await db.saveSessionSnapshot(
+            SessionSnapshot(
+                spaces: BrowserSpace.defaultSeeds,
+                globalPins: [GlobalPin(url: "https://app.example.org/cb?code=CANARY", title: "Bad Pin", sortOrder: 0)],
+                savedTabs: [badTab, goodTab],
+                selectedTabBySpace: [engID: goodTab.id],
+                activeSpaceID: engID
+            )
+        )
+        let rawSnap = try await db.loadSessionSnapshot()
+        let snap = try XCTUnwrap(rawSnap)
+        XCTAssertTrue(snap.globalPins.isEmpty)
+        let restoredBadTab = try XCTUnwrap(snap.savedTabs.first { $0.id == badTab.id })
+        XCTAssertNil(restoredBadTab.url, "Auth-callback tab URL must not be persisted")
+        let restoredGoodTab = try XCTUnwrap(snap.savedTabs.first { $0.id == goodTab.id })
+        XCTAssertEqual(restoredGoodTab.title, "mail.google.com")
+        try await db.close()
+    }
+
+    // MARK: - 17. A11: updateHistoryTitle Refreshes Title & FTS Without Incrementing Visit Count
+
+    func testHistoryUpdateTitleDoesNotIncrementVisitCount() async throws {
+        let db = try BrowserDatabase(databaseURL: makeDatabaseURL(name: "history-title.sqlite"))
+        let engID = BrowserSpace.engineeringID
+        let url = "https://example.org/architecture"
+
+        try await db.recordHistoryVisit(
+            spaceID: engID,
+            url: url,
+            title: "Loading Placeholder",
+            visitedAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        try await db.updateHistoryTitle(
+            spaceID: engID,
+            url: url,
+            title: "Sequoia Architecture Guide"
+        )
+
+        let recent = try await db.listRecentHistory(spaceID: engID, limit: 10)
+        XCTAssertEqual(recent.count, 1)
+        XCTAssertEqual(recent.first?.visitCount, 1, "updateHistoryTitle must NOT increment visitCount")
+        XCTAssertEqual(recent.first?.title, "Sequoia Architecture Guide")
+
+        let staleHits = try await db.searchHistory(spaceID: engID, query: "Placeholder", limit: 10)
+        XCTAssertTrue(staleHits.isEmpty)
+        let freshHits = try await db.searchHistory(spaceID: engID, query: "Architecture", limit: 10)
+        XCTAssertEqual(freshHits.count, 1)
+        XCTAssertEqual(freshHits.first?.visitCount, 1)
+        try await db.close()
+    }
+
+    // MARK: - 18. A14: v3_saved_tabs_is_pinned Preserves Local & Shared Pinned Tabs
+
+    func testMigrationV3PreservesLocalAndSharedPinnedTabs() async throws {
+        let dbURL = makeDatabaseURL(name: "pinned-v3.sqlite")
+        let engID = BrowserSpace.engineeringID
+
+        let sharedPin = GlobalPin(id: UUID(), url: "https://swift.org/", title: "Swift", sortOrder: 0)
+        let localPinnedTab = SavedTabRecord(
+            id: UUID(),
+            spaceID: engID,
+            pinID: nil,
+            isPinned: true,
+            title: "Local Pin",
+            url: "https://example.org/local-pin",
+            sortOrder: 0
+        )
+        let sharedPinnedTab = SavedTabRecord(
+            id: UUID(),
+            spaceID: engID,
+            pinID: sharedPin.id,
+            isPinned: true,
+            title: "Swift",
+            url: "https://swift.org/",
+            sortOrder: 1
+        )
+        let normalTab = SavedTabRecord(
+            id: UUID(),
+            spaceID: engID,
+            pinID: nil,
+            isPinned: false,
+            title: "Regular Tab",
+            url: "https://example.org/regular",
+            sortOrder: 2
+        )
+
+        do {
+            let db1 = try BrowserDatabase(databaseURL: dbURL)
+            try await db1.saveSessionSnapshot(
+                SessionSnapshot(
+                    spaces: BrowserSpace.defaultSeeds,
+                    globalPins: [sharedPin],
+                    savedTabs: [localPinnedTab, sharedPinnedTab, normalTab],
+                    selectedTabBySpace: [engID: localPinnedTab.id],
+                    activeSpaceID: engID
+                )
+            )
+            try await db1.close()
+        }
+
+        do {
+            let db2 = try BrowserDatabase(databaseURL: dbURL)
+            let rawRestored = try await db2.loadSessionSnapshot()
+            let restored = try XCTUnwrap(rawRestored)
+
+            let restoredLocal = try XCTUnwrap(restored.savedTabs.first { $0.id == localPinnedTab.id })
+            XCTAssertTrue(restoredLocal.isPinned, "Local pinned tab must preserve isPinned == true across reopen")
+            XCTAssertNil(restoredLocal.pinID)
+
+            let restoredShared = try XCTUnwrap(restored.savedTabs.first { $0.id == sharedPinnedTab.id })
+            XCTAssertTrue(restoredShared.isPinned)
+            XCTAssertEqual(restoredShared.pinID, sharedPin.id)
+
+            let restoredNormal = try XCTUnwrap(restored.savedTabs.first { $0.id == normalTab.id })
+            XCTAssertFalse(restoredNormal.isPinned)
+            XCTAssertNil(restoredNormal.pinID)
+            try await db2.close()
+        }
+    }
+
+    // MARK: - 19. A17 & A53: Space-Scoped Bookmark ID Operations Prevent Cross-Space Leakage
+
+    func testSpaceScopedBookmarkIDPreventsCrossSpaceDeletionOrOverwrite() async throws {
+        let db = try BrowserDatabase(databaseURL: makeDatabaseURL(name: "space-scoped-bm.sqlite"))
+        let engID = BrowserSpace.engineeringID
+        let designID = BrowserSpace.designID
+
+        let engBookmark = try await db.upsertBookmark(
+            BookmarkRecord(
+                spaceID: engID,
+                title: "Engineering Exclusive",
+                url: "https://eng.example.org/secret"
+            )
+        )
+        let engBookmarkID = try XCTUnwrap(engBookmark.id)
+
+        // Attempting to delete Engineering's bookmark using Design's spaceID must be a no-op.
+        try await db.deleteBookmark(id: engBookmarkID, spaceID: designID)
+        let engAfterWrongDelete = try await db.listBookmarks(spaceID: engID)
+        XCTAssertEqual(engAfterWrongDelete.count, 1)
+        let engFTSAfterWrongDelete = try await db.searchBookmarks(spaceID: engID, query: "Exclusive", limit: 10)
+        XCTAssertEqual(engFTSAfterWrongDelete.count, 1)
+
+        // Attempting to overwrite Engineering's bookmark ID from Design must NOT mutate Engineering's row.
+        let designInsert = try await db.upsertBookmark(
+            BookmarkRecord(
+                id: engBookmarkID,
+                spaceID: designID,
+                title: "Design Attempt",
+                url: "https://design.example.org/other"
+            )
+        )
+        XCTAssertNotEqual(designInsert.id, engBookmarkID)
+
+        let engAfterWrongUpsert = try await db.listBookmarks(spaceID: engID)
+        XCTAssertEqual(engAfterWrongUpsert.count, 1)
+        XCTAssertEqual(engAfterWrongUpsert.first?.title, "Engineering Exclusive")
+        XCTAssertEqual(engAfterWrongUpsert.first?.url, "https://eng.example.org/secret")
+
+        // Deleting with the correct Space ID succeeds cleanly.
+        try await db.deleteBookmark(id: engBookmarkID, spaceID: engID)
+        let engAfterCorrectDelete = try await db.listBookmarks(spaceID: engID)
+        XCTAssertTrue(engAfterCorrectDelete.isEmpty)
         try await db.close()
     }
 }

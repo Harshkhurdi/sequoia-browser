@@ -14,7 +14,7 @@ final class SequoiaBrowserSmokeTests: XCTestCase {
         )
     }
 
-    func testHostedTestEnvironmentIsDetectedAndIsolated() {
+    func testHostedTestEnvironmentIsDetectedAndIsolated() throws {
         let sessionID = UUID()
         let runtime = RuntimeEnvironment.detect(sessionID: sessionID)
 
@@ -34,6 +34,25 @@ final class SequoiaBrowserSmokeTests: XCTestCase {
 
         let suiteName = runtime.userDefaultsSuiteName
         XCTAssertEqual(suiteName, "local.sequoia.browser.tests.\(sessionID.uuidString)")
+
+        let prefsFileURL = try XCTUnwrap(runtime.preferencesFileURL())
+        XCTAssertTrue(
+            prefsFileURL.standardizedFileURL.path.hasPrefix(tempRoot),
+            "Hosted test preferences file must remain strictly inside temporaryDirectory"
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: prefsFileURL.path),
+            "Detecting test runtime should not create preferences file on disk"
+        )
+
+        let disposableSeeds = BrowserSpace.makeDisposableTestSeeds()
+        XCTAssertEqual(disposableSeeds.count, 3)
+        for seed in disposableSeeds {
+            XCTAssertFalse(
+                BrowserSpace.productionSeedIDs.contains(seed.id),
+                "Disposable test Space seeds must never reuse production Space UUIDs"
+            )
+        }
     }
 
     func testStandardModeResolvesSandboxedApplicationSupportPath() {
@@ -46,6 +65,7 @@ final class SequoiaBrowserSmokeTests: XCTestCase {
         XCTAssertFalse(runtime.isRunningTests)
         XCTAssertEqual(runtime.mode, .standard)
         XCTAssertNil(runtime.userDefaultsSuiteName)
+        XCTAssertNil(runtime.preferencesFileURL())
 
         let resolved = runtime.storageDirectoryURL(applicationSupportDirectory: fakeAppSupport)
         XCTAssertEqual(

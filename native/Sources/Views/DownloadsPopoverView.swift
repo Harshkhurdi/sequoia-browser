@@ -52,6 +52,10 @@ public struct DownloadsPopoverView: View {
                     privateDiskNotice
                 }
 
+                if let actionError = engine.lastDownloadActionError {
+                    downloadActionErrorBanner(actionError)
+                }
+
                 if engine.downloads.isEmpty {
                     emptyState
                 } else {
@@ -122,6 +126,41 @@ public struct DownloadsPopoverView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+    }
+
+    // MARK: - Download Action Error Banner (A27)
+
+    private func downloadActionErrorBanner(_ actionError: DownloadActionError) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Color(hex: isDark ? "#F87171" : "#DC2626"))
+                .padding(.top, 1)
+
+            Text(actionError.message)
+                .font(.system(size: 11))
+                .foregroundStyle(theme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 4)
+
+            Button("Dismiss") {
+                engine.dismissDownloadActionError()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(theme.textSecondary)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(hex: isDark ? "#F87171" : "#DC2626").opacity(isDark ? 0.14 : 0.09))
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(theme.subtleDivider.color)
+                .frame(height: 1)
+        }
+        .accessibilityIdentifier("sequoia.downloads.actionError")
     }
 
     // MARK: - Private Browsing Honest Disk Notice

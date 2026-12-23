@@ -117,6 +117,21 @@ public final class TabStore {
         tabs(in: activeIdentity)
     }
 
+    public var activePrivateSessionID: UUID? {
+        if let currentPrivate = activeTab.identity.privateSessionID {
+            return currentPrivate
+        }
+        return tabs.first(where: \.isPrivate)?.identity.privateSessionID
+    }
+
+    public var hasActivePrivateSession: Bool {
+        activePrivateSessionID != nil
+    }
+
+    public var privateTabCount: Int {
+        tabs.filter(\.isPrivate).count
+    }
+
     public func tabs(in identity: BrowsingIdentity) -> [BrowserTab] {
         tabs.filter { $0.identity == identity }
     }
@@ -134,6 +149,9 @@ public final class TabStore {
     }
 
     public func canReopenClosedTab(inSpace spaceID: UUID? = nil) -> Bool {
+        if spaceID == nil && activeTab.isPrivate {
+            return false
+        }
         let targetSpace = spaceID ?? activeSpaceID
         return !(closedTabsBySpace[targetSpace]?.isEmpty ?? true)
     }
@@ -148,17 +166,22 @@ public final class TabStore {
         activate: Bool = true,
         isPendingLazyLoad: Bool = false,
         isPinned: Bool = false,
-        pinID: UUID? = nil
+        pinID: UUID? = nil,
+        isStartPage: Bool? = nil,
+        openerTabID: UUID? = nil
     ) -> BrowserTab {
-        let targetIdentity = identity ?? .space(activeSpaceID)
+        let targetIdentity = identity ?? activeTab.identity
         let effectivePinned = targetIdentity.isPrivate ? false : isPinned
         let effectivePinID = targetIdentity.isPrivate ? nil : pinID
-        let resolvedTitle = title ?? (url == nil ? "Start Page" : URLResolver().displayDomain(for: url))
+        let effectiveStartPage = isStartPage ?? (url == nil)
+        let resolvedTitle = title ?? (effectiveStartPage ? "Start Page" : (url.map { URLResolver().displayDomain(for: $0) } ?? "New Window"))
 
         let newTab = BrowserTab(
             identity: targetIdentity,
             pinID: effectivePinID,
             isPinned: effectivePinned,
+            isStartPage: effectiveStartPage,
+            openerTabID: openerTabID,
             title: resolvedTitle,
             url: url,
             isPendingLazyLoad: isPendingLazyLoad,
@@ -184,6 +207,40 @@ public final class TabStore {
     }
 
     @discardableResult
+    public func switchToActivePrivateSession() -> BrowserTab? {
+        guard let sessionID = activePrivateSessionID else {
+            return nil
+        }
+        let privateTabs = tabs(in: .privateSession(sessionID))
+        guard let mostRecent = privateTabs.max(by: { $0.lastActiveAt < $1.lastActiveAt }) else {
+            return nil
+        }
+        return selectTab(id: mostRecent.id)
+    }
+
+    @discardableResult
+    public func closePrivateSession(sessionID: UUID? = nil) -> [BrowserTab] {
+        guard let targetSessionID = sessionID ?? activePrivateSessionID else {
+            return []
+        }
+        let removed = tabs.filter { $0.identity == .privateSession(targetSessionID) }
+        guard !removed.isEmpty else {
+            return []
+        }
+
+        let removedIDs = Set(removed.map(\.id))
+        let activeWasInSession = removedIDs.contains(activeTabID)
+        tabs.removeAll { $0.identity == .privateSession(targetSessionID) }
+
+        if activeWasInSession {
+            let fallback = ensureSelectedTab(inSpace: activeSpaceID)
+            activeTabID = fallback.tab.id
+            touchActiveTimestamp(for: fallback.tab.id)
+        }
+        return removed
+    }
+
+    @discardableResult
     public func closeTab(id: UUID) -> TabCloseResult? {
         guard let globalIndex = tabs.firstIndex(where: { $0.id == id }) else {
             return nil
@@ -203,7 +260,8 @@ public final class TabStore {
                     title: closedTab.title,
                     url: closedTab.url,
                     spaceID: spaceID,
-                    wasPinned: closedTab.isPinned
+                    wasPinned: closedTab.isPinned,
+                    pinID: closedTab.pinID
                 )
             )
             if stack.count > Self.maxClosedTabsPerSpace {
@@ -232,14 +290,22 @@ public final class TabStore {
                 )
             }
 
-            let neighborIndex = min(closedIndexInIdentity, remainingInIdentity.count - 1)
-            let neighbor = remainingInIdentity[neighborIndex]
+            let nextSelected: BrowserTab
+            if let openerID = closedTab.openerTabID,
+               let opener = remainingInIdentity.first(where: { $0.id == openerID })
+            {
+                nextSelected = opener
+            } else {
+                let neighborIndex = min(closedIndexInIdentity, remainingInIdentity.count - 1)
+                nextSelected = remainingInIdentity[neighborIndex]
+            }
+
             if selectedTabBySpace[spaceID] == id {
-                selectedTabBySpace[spaceID] = neighbor.id
+                selectedTabBySpace[spaceID] = nextSelected.id
             }
             if activeTabID == id {
-                activeTabID = neighbor.id
-                touchActiveTimestamp(for: neighbor.id)
+                activeTabID = nextSelected.id
+                touchActiveTimestamp(for: nextSelected.id)
             }
             return TabCloseResult(
                 closedTab: closedTab,
@@ -263,11 +329,19 @@ public final class TabStore {
                 )
             }
 
-            let neighborIndex = min(closedIndexInIdentity, remainingInIdentity.count - 1)
-            let neighbor = remainingInIdentity[neighborIndex]
+            let nextSelected: BrowserTab
+            if let openerID = closedTab.openerTabID,
+               let opener = remainingInIdentity.first(where: { $0.id == openerID })
+            {
+                nextSelected = opener
+            } else {
+                let neighborIndex = min(closedIndexInIdentity, remainingInIdentity.count - 1)
+                nextSelected = remainingInIdentity[neighborIndex]
+            }
+
             if activeTabID == id {
-                activeTabID = neighbor.id
-                touchActiveTimestamp(for: neighbor.id)
+                activeTabID = nextSelected.id
+                touchActiveTimestamp(for: nextSelected.id)
             }
             return TabCloseResult(
                 closedTab: closedTab,
@@ -280,18 +354,33 @@ public final class TabStore {
 
     @discardableResult
     public func reopenLastClosedTab(in spaceID: UUID? = nil) -> BrowserTab? {
+        if spaceID == nil && activeTab.isPrivate {
+            return nil
+        }
         let targetSpace = spaceID ?? activeSpaceID
         guard var stack = closedTabsBySpace[targetSpace], let record = stack.popLast() else {
             return nil
         }
         closedTabsBySpace[targetSpace] = stack
+
+        let restoredPinID: UUID?
+        if let candidatePinID = record.pinID,
+           globalPins.contains(where: { $0.id == candidatePinID }),
+           !tabs.contains(where: { $0.identity == .space(targetSpace) && $0.pinID == candidatePinID })
+        {
+            restoredPinID = candidatePinID
+        } else {
+            restoredPinID = nil
+        }
+
         return openNewTab(
             in: .space(targetSpace),
             url: record.url,
             title: record.title,
             activate: true,
             isPendingLazyLoad: false,
-            isPinned: record.wasPinned
+            isPinned: record.wasPinned,
+            pinID: restoredPinID
         )
     }
 
@@ -332,6 +421,9 @@ public final class TabStore {
 
     // MARK: - Pinning & Reordering
 
+    /// Toggles a LOCAL Space pin only (`isPinned = true, pinID = nil`).
+    /// Never implicitly promotes a tab into a cross-Space `GlobalPin` (A12); callers must use
+    /// `shareTabPinAcrossSpaces(tabID:)` after explicit user confirmation.
     @discardableResult
     public func togglePin(tabID: UUID) -> BrowserTab? {
         guard let index = tabs.firstIndex(where: { $0.id == tabID }) else {
@@ -342,35 +434,131 @@ public final class TabStore {
             return nil
         }
 
-        tabs[index].isPinned.toggle()
-        let isNowPinned = tabs[index].isPinned
-
-        if isNowPinned {
-            if let urlString = tabs[index].url?.absoluteString {
-                if let existingPin = globalPins.first(where: { $0.url == urlString }) {
-                    tabs[index].pinID = existingPin.id
-                } else {
-                    let pin = GlobalPin(
-                        url: urlString,
-                        title: tabs[index].title,
-                        sortOrder: globalPins.count
-                    )
-                    globalPins.append(pin)
-                    tabs[index].pinID = pin.id
-                }
-            }
-        } else {
-            let previousPinID = tabs[index].pinID
+        if tabs[index].isPinned {
+            tabs[index].isPinned = false
             tabs[index].pinID = nil
-            if let previousPinID, !tabs.contains(where: { $0.pinID == previousPinID }) {
-                globalPins.removeAll(where: { $0.id == previousPinID })
-                reindexGlobalPins()
-            }
+        } else {
+            tabs[index].isPinned = true
+            tabs[index].pinID = nil
         }
 
         let updatedID = tabs[index].id
         tabs = Self.normalizePinGrouping(tabs)
         return tab(withID: updatedID)
+    }
+
+    /// Explicitly shares a normal tab as a cross-Space `GlobalPin` and creates independent
+    /// lazy-loaded mirror tabs in every other normal Space (A12/A13).
+    @discardableResult
+    public func shareTabPinAcrossSpaces(tabID: UUID) -> GlobalPin? {
+        guard let index = tabs.firstIndex(where: { $0.id == tabID }) else {
+            return nil
+        }
+        let targetTab = tabs[index]
+        guard !targetTab.isPrivate,
+              !targetTab.isStartPage,
+              let url = targetTab.url,
+              PrivacyBoundary.isEligibleForSharedPin(url: url)
+        else {
+            return nil
+        }
+
+        let urlString = url.absoluteString
+        let cleanTitle = PrivacyBoundary.sanitizedTitle(targetTab.title, fallbackURL: url)
+        let pin: GlobalPin
+        if let existingPinID = targetTab.pinID,
+           let existing = globalPins.first(where: { $0.id == existingPinID })
+        {
+            pin = existing
+        } else if let existingByURL = globalPins.first(where: { $0.url == urlString }) {
+            pin = existingByURL
+        } else {
+            let created = GlobalPin(
+                url: urlString,
+                title: cleanTitle,
+                sortOrder: globalPins.count
+            )
+            globalPins.append(created)
+            pin = created
+        }
+
+        tabs[index].isPinned = true
+        tabs[index].pinID = pin.id
+        syncGlobalPinsAcrossNormalSpaces()
+        return pin
+    }
+
+    /// Removes a shared `GlobalPin`, clears `pinID` on active/loaded tabs, and removes untouched
+    /// lazy-loaded mirror tabs in non-active Spaces.
+    public func unshareGlobalPin(pinID: UUID) {
+        globalPins.removeAll(where: { $0.id == pinID })
+        reindexGlobalPins()
+
+        var removedIDs = Set<UUID>()
+        for idx in tabs.indices.reversed() where tabs[idx].pinID == pinID {
+            let tab = tabs[idx]
+            if case .space(let spaceID) = tab.identity,
+               spaceID != activeSpaceID,
+               tab.isPendingLazyLoad,
+               tab.id != activeTabID
+            {
+                let remainingInSpace = tabs.filter { $0.identity == .space(spaceID) && $0.id != tab.id }
+                if !remainingInSpace.isEmpty {
+                    removedIDs.insert(tab.id)
+                    tabs.remove(at: idx)
+                    if selectedTabBySpace[spaceID] == tab.id {
+                        selectedTabBySpace[spaceID] = remainingInSpace[0].id
+                    }
+                    continue
+                }
+            }
+            tabs[idx].pinID = nil
+        }
+
+        if !removedIDs.isEmpty {
+            tabs = Self.normalizePinGrouping(tabs)
+        }
+    }
+
+    /// Ensures every normal `BrowserSpace` contains an independent tab instance for each
+    /// `GlobalPin` (spawning lazy-loaded pinned tabs in Spaces that lack one).
+    public func syncGlobalPinsAcrossNormalSpaces() {
+        let orderedPins = globalPins.sorted { $0.sortOrder < $1.sortOrder }
+        guard !orderedPins.isEmpty else {
+            tabs = Self.normalizePinGrouping(tabs)
+            return
+        }
+
+        for space in spaces {
+            for pin in orderedPins {
+                guard let pinURL = URL(string: pin.url),
+                      PrivacyBoundary.isEligibleForSharedPin(url: pinURL)
+                else {
+                    continue
+                }
+                let alreadyExists = tabs.contains {
+                    $0.identity == .space(space.id) && $0.pinID == pin.id
+                }
+                if !alreadyExists {
+                    let mirror = BrowserTab(
+                        identity: .space(space.id),
+                        pinID: pin.id,
+                        isPinned: true,
+                        isStartPage: false,
+                        title: pin.title,
+                        url: pinURL,
+                        isPendingLazyLoad: true,
+                        lastActiveAt: Date()
+                    )
+                    tabs.append(mirror)
+                    if selectedTabBySpace[space.id] == nil {
+                        selectedTabBySpace[space.id] = mirror.id
+                    }
+                }
+            }
+        }
+
+        tabs = Self.normalizePinGrouping(tabs)
     }
 
     @discardableResult
@@ -394,6 +582,27 @@ public final class TabStore {
 
         let moved = tabs.remove(at: sourceIndex)
         tabs.insert(moved, at: targetIndex)
+
+        // Update global pin sort order when shared pins are reordered within the pinned group.
+        if source.isPinned, !globalPins.isEmpty {
+            let sharedPinIDsInOrder = tabs(in: source.identity).compactMap { $0.isPinned ? $0.pinID : nil }
+            if !sharedPinIDsInOrder.isEmpty {
+                var reorderedGlobals: [GlobalPin] = []
+                for pinID in sharedPinIDsInOrder {
+                    if let pin = globalPins.first(where: { $0.id == pinID }),
+                       !reorderedGlobals.contains(where: { $0.id == pin.id })
+                    {
+                        reorderedGlobals.append(pin)
+                    }
+                }
+                for pin in globalPins where !reorderedGlobals.contains(where: { $0.id == pin.id }) {
+                    reorderedGlobals.append(pin)
+                }
+                globalPins = reorderedGlobals
+                reindexGlobalPins()
+            }
+        }
+
         return true
     }
 
@@ -482,10 +691,12 @@ public final class TabStore {
         return tabs[index]
     }
 
+    /// Safe no-op prior to Phase 5 audio controls: public macOS `WKWebView` does not expose
+    /// per-tab audio muting, so `isMuted` remains honestly `false` (A28).
     @discardableResult
     public func toggleMute(tabID: UUID) -> BrowserTab? {
         updateTab(id: tabID) { tab in
-            tab.isMuted.toggle()
+            tab.isMuted = false
         }
     }
 

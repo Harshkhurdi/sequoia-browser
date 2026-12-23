@@ -24,15 +24,29 @@ public final class WebViewRegistry: WebViewRegistryManaging {
         var loadCount: Int
     }
 
+    private let runtime: RuntimeEnvironment
+    private let allowProductionSpaceIdentifiersInTests: Bool
+
     private var entries: [UUID: Entry] = [:]
     private var persistentStores: [UUID: WKWebsiteDataStore] = [:]
+    private var createdPersistentStoreIDs: Set<UUID> = []
     private var privateStores: [UUID: WKWebsiteDataStore] = [:]
     private var cleanupHandlers: [UUID: @MainActor () -> Void] = [:]
 
-    public init() {}
+    public init(
+        runtime: RuntimeEnvironment = RuntimeEnvironment.detect(),
+        allowProductionSpaceIdentifiersInTests: Bool = false
+    ) {
+        self.runtime = runtime
+        self.allowProductionSpaceIdentifiersInTests = allowProductionSpaceIdentifiersInTests
+    }
 
     public var liveWebViewCount: Int {
         entries.count
+    }
+
+    public var trackedPersistentStoreIdentifiers: Set<UUID> {
+        createdPersistentStoreIDs
     }
 
     public func dataStore(for identity: BrowsingIdentity) -> WKWebsiteDataStore {
@@ -41,8 +55,15 @@ public final class WebViewRegistry: WebViewRegistryManaging {
             if let existing = persistentStores[spaceID] {
                 return existing
             }
+            if runtime.isRunningTests && !allowProductionSpaceIdentifiersInTests {
+                precondition(
+                    !BrowserSpace.productionSeedIDs.contains(spaceID),
+                    "Automated tests must never instantiate persistent WKWebsiteDataStore with production Space UUIDs (use BrowserSpace.makeDisposableTestSeeds() or UUID())."
+                )
+            }
             let store = WKWebsiteDataStore(forIdentifier: spaceID)
             persistentStores[spaceID] = store
+            createdPersistentStoreIDs.insert(spaceID)
             return store
 
         case .privateSession(let sessionID):
@@ -73,6 +94,17 @@ public final class WebViewRegistry: WebViewRegistryManaging {
         cleanupHandlers[tabID] = handler
     }
 
+    public func makeWebViewConfiguration(for identity: BrowsingIdentity) -> WKWebViewConfiguration {
+        let fresh = WKWebViewConfiguration()
+        fresh.websiteDataStore = dataStore(for: identity)
+        fresh.applicationNameForUserAgent = "SequoiaBrowser/\(runtime.identity.shortVersion)"
+        fresh.preferences.javaScriptCanOpenWindowsAutomatically = false
+        fresh.preferences.isElementFullscreenEnabled = true
+        fresh.allowsAirPlayForMediaPlayback = true
+        fresh.defaultWebpagePreferences.allowsContentJavaScript = true
+        return fresh
+    }
+
     public func webView(
         for tab: BrowserTab,
         inheritedConfiguration: WKWebViewConfiguration? = nil
@@ -90,11 +122,7 @@ public final class WebViewRegistry: WebViewRegistryManaging {
             // Strictly preserve WebKit's popup configuration (opener process & data store).
             configuration = inheritedConfiguration
         } else {
-            let fresh = WKWebViewConfiguration()
-            fresh.websiteDataStore = dataStore(for: tab.identity)
-            fresh.preferences.javaScriptCanOpenWindowsAutomatically = false
-            fresh.defaultWebpagePreferences.allowsContentJavaScript = true
-            configuration = fresh
+            configuration = makeWebViewConfiguration(for: tab.identity)
         }
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
@@ -163,6 +191,38 @@ public final class WebViewRegistry: WebViewRegistryManaging {
             ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
             modifiedSince: .distantPast
         )
+    }
+
+    /// Releases all live WebViews owned by tracked non-production persistent Space stores,
+    /// clears their website data, and removes only those disposable stores from WebKit storage.
+    public func removeAllTrackedPersistentStores() async {
+        let removableIDs = createdPersistentStoreIDs.filter {
+            !BrowserSpace.productionSeedIDs.contains($0)
+        }
+        guard !removableIDs.isEmpty else {
+            return
+        }
+
+        let matchingTabIDs = entries.compactMap { tabID, entry -> UUID? in
+            guard case .space(let spaceID) = entry.identity, removableIDs.contains(spaceID) else {
+                return nil
+            }
+            return tabID
+        }
+        for tabID in matchingTabIDs {
+            removeWebView(for: tabID)
+        }
+
+        for spaceID in removableIDs {
+            if let store = persistentStores.removeValue(forKey: spaceID) {
+                await store.removeData(
+                    ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                    modifiedSince: .distantPast
+                )
+            }
+            try? await WKWebsiteDataStore.remove(forIdentifier: spaceID)
+            createdPersistentStoreIDs.remove(spaceID)
+        }
     }
 
     public func loadCount(for tabID: UUID) -> Int {

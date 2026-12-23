@@ -292,5 +292,47 @@ final class URLResolverTests: XCTestCase {
             resolver.displayURLString(for: URL(string: "https://github.com/Harshkhurdi/browser-")!),
             "https://github.com/Harshkhurdi/browser-"
         )
+        // A22: Deceptive / unexpected non-default port changes remain explicitly visible.
+        XCTAssertEqual(
+            resolver.displayDomain(for: URL(string: "http://example.org:443/login")!),
+            "example.org:443"
+        )
+        XCTAssertEqual(
+            resolver.displayDomain(for: URL(string: "https://example.org:80/login")!),
+            "example.org:80"
+        )
+        XCTAssertEqual(
+            resolver.displayDomain(for: URL(string: "https://example.org:8443/app")!),
+            "example.org:8443"
+        )
+    }
+
+    func testMalformedLocalPortsAndUnicodeIDNDomains() {
+        // A44: Invalid ports on local/explicit hosts reject cleanly instead of forwarding to search.
+        let badPortInputs = [
+            "localhost:99999",
+            "localhost:0",
+            "localhost:",
+            "127.0.0.1:abc",
+            "127.0.0.1:99999",
+            "127.0.0.999:8080",
+            "http://localhost:99999",
+            "[::1]:99999",
+        ]
+        for input in badPortInputs {
+            XCTAssertEqual(
+                resolver.resolve(input, searchConfig: .default),
+                .rejected(.malformedURL),
+                "Malformed local host:port '\(input)' must reject instead of searching"
+            )
+        }
+
+        // Unicode IDN domain resolves to valid HTTPS URL cleanly.
+        let idnResolution = resolver.resolve("münchen.de", searchConfig: .default)
+        guard case .navigate(let idnURL) = idnResolution else {
+            return XCTFail("Expected navigate resolution for Unicode IDN domain 'münchen.de', got \(idnResolution)")
+        }
+        XCTAssertEqual(idnURL.scheme, "https")
+        XCTAssertFalse(idnURL.host?.isEmpty ?? true)
     }
 }

@@ -43,7 +43,10 @@ final class Phase1BrowserIntegrationTests: XCTestCase {
     override func tearDown() async throws {
         containerView?.detachIfCurrentlyHosting()
 
-        if let engine = activeEngine {
+        let engineToTeardown = activeEngine
+        activeEngine = nil
+
+        if let engine = engineToTeardown {
             let openIDs = engine.tabs.map(\.id)
             for tabID in openIDs {
                 engine.registry.removeWebView(for: tabID)
@@ -52,15 +55,17 @@ final class Phase1BrowserIntegrationTests: XCTestCase {
                 await engine.clearWebsiteData(for: .space(spaceID))
             }
         }
-        activeEngine = nil
 
         testWindow?.contentView = nil
         testWindow?.close()
         testWindow = nil
         containerView = nil
 
-        // Allow WebKit/AppKit autorelease pools to drain before removing disposable identifier stores.
+        // Allow WebKit/AppKit autorelease pools to drain before removing tracked disposable stores.
         await drainMainRunLoop(milliseconds: 50)
+        if let engine = engineToTeardown {
+            await engine.registry.removeAllTrackedPersistentStores()
+        }
         for spaceID in disposableSpaceIDs {
             try? await WKWebsiteDataStore.remove(forIdentifier: spaceID)
         }

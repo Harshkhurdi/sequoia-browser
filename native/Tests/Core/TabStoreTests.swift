@@ -88,7 +88,10 @@ final class TabStoreTests: XCTestCase {
         XCTAssertEqual(visibleAfterPin[1].id, docsTab.id)
         XCTAssertEqual(visibleAfterPin[2].id, startTab.id)
         XCTAssertEqual(visibleAfterPin[3].id, issueTab.id)
-        XCTAssertEqual(store.globalPins.count, 2)
+        // A12: Local `togglePin` must NOT silently create cross-Space `GlobalPin`s.
+        XCTAssertTrue(store.globalPins.isEmpty)
+        XCTAssertNil(visibleAfterPin[0].pinID)
+        XCTAssertNil(visibleAfterPin[1].pinID)
 
         // Reorder within pinned group succeeds.
         XCTAssertTrue(store.reorderTab(sourceID: docsTab.id, targetID: repoTab.id))
@@ -229,9 +232,118 @@ final class TabStoreTests: XCTestCase {
         XCTAssertEqual(duplicate?.url, original.url)
         XCTAssertEqual(duplicate?.identity, original.identity)
 
-        let muted = store.toggleMute(tabID: original.id)
-        XCTAssertEqual(muted?.isMuted, true)
-        let unmuted = store.toggleMute(tabID: original.id)
-        XCTAssertEqual(unmuted?.isMuted, false)
+        // A28: Public WKWebView has no per-tab audio mute prior to Phase 5; stays honestly false.
+        let muteResult = store.toggleMute(tabID: original.id)
+        XCTAssertEqual(muteResult?.isMuted, false)
+    }
+
+    func testPrivateSessionNewTabDefaultsToSamePrivateSessionAndReachabilityControls() {
+        let store = TabStore(spaces: BrowserSpace.makeDisposableTestSeeds())
+        let normalTab = store.activeTab
+        let sessionID = UUID()
+
+        // Open first private tab
+        let firstPrivate = store.openNewTab(
+            in: .privateSession(sessionID),
+            url: URL(string: "http://127.0.0.1:1/priv-1")!,
+            activate: true
+        )
+        XCTAssertTrue(store.hasActivePrivateSession)
+        XCTAssertEqual(store.activePrivateSessionID, sessionID)
+        XCTAssertEqual(store.privateTabCount, 1)
+
+        // A08: `openNewTab()` without explicit identity while inside a private session stays in that SAME private session!
+        let secondPrivate = store.openNewTab(activate: true)
+        XCTAssertEqual(secondPrivate.identity, .privateSession(sessionID))
+        XCTAssertEqual(store.privateTabCount, 2)
+
+        // A09: Reopen closed tab is unavailable while viewing a private session.
+        XCTAssertFalse(store.canReopenClosedTab())
+        XCTAssertNil(store.reopenLastClosedTab())
+
+        // Switching to normal Space keeps private session reachable via `switchToActivePrivateSession()`.
+        store.selectTab(id: normalTab.id)
+        XCTAssertFalse(store.activeTab.isPrivate)
+        XCTAssertTrue(store.hasActivePrivateSession)
+        let returned = store.switchToActivePrivateSession()
+        XCTAssertEqual(returned?.identity, .privateSession(sessionID))
+        XCTAssertEqual(returned?.id, secondPrivate.id)
+
+        // Closing the private session removes all private tabs and returns to normal Space.
+        let removed = store.closePrivateSession()
+        XCTAssertEqual(Set(removed.map(\.id)), [firstPrivate.id, secondPrivate.id])
+        XCTAssertFalse(store.hasActivePrivateSession)
+        XCTAssertEqual(store.privateTabCount, 0)
+        XCTAssertEqual(store.activeTabID, normalTab.id)
+    }
+
+    func testExplicitSharedPinSyncsLazyMirrorsAcrossSpacesAndUnshareCleansUp() {
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let store = TabStore(spaces: spaces)
+        let engSpace = spaces[0].id
+        let designSpace = spaces[1].id
+        let readingSpace = spaces[2].id
+
+        let docsTab = store.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "https://docs.swift.org")!,
+            title: "Swift Docs"
+        )
+        let authTab = store.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "https://example.org/oauth/callback?code=secret123")!,
+            title: "OAuth Callback"
+        )
+
+        // A12: Auth-callback URLs cannot become shared pins.
+        XCTAssertNil(store.shareTabPinAcrossSpaces(tabID: authTab.id))
+
+        // A12/A13: Explicit share creates GlobalPin and independent lazy-loaded pinned mirrors in other Spaces.
+        let sharedPin = store.shareTabPinAcrossSpaces(tabID: docsTab.id)
+        XCTAssertNotNil(sharedPin)
+        XCTAssertEqual(store.globalPins.count, 1)
+        XCTAssertEqual(store.tab(withID: docsTab.id)?.pinID, sharedPin?.id)
+
+        let designMirror = store.tabs(inSpace: designSpace).first(where: { $0.pinID == sharedPin?.id })
+        let readingMirror = store.tabs(inSpace: readingSpace).first(where: { $0.pinID == sharedPin?.id })
+        XCTAssertNotNil(designMirror)
+        XCTAssertNotNil(readingMirror)
+        XCTAssertTrue(designMirror?.isPendingLazyLoad == true)
+        XCTAssertTrue(designMirror?.isPinned == true)
+        XCTAssertNotEqual(designMirror?.id, docsTab.id)
+
+        // Closing a shared-pin tab records pinID and reopening restores it when pin still exists (A14).
+        _ = store.closeTab(id: docsTab.id)
+        let reopened = store.reopenLastClosedTab(in: engSpace)
+        XCTAssertEqual(reopened?.isPinned, true)
+        XCTAssertEqual(reopened?.pinID, sharedPin?.id)
+
+        // Unsharing removes the GlobalPin and clears pinID.
+        if let pinID = sharedPin?.id {
+            store.unshareGlobalPin(pinID: pinID)
+        }
+        XCTAssertTrue(store.globalPins.isEmpty)
+        XCTAssertNil(store.tab(withID: reopened!.id)?.pinID)
+    }
+
+    func testClosingPopupTabReturnsSelectionToOpenerTab() {
+        let store = TabStore(spaces: BrowserSpace.makeDisposableTestSeeds())
+        let opener = store.openNewTab(url: URL(string: "http://127.0.0.1:1/opener")!, title: "Opener")
+        _ = store.openNewTab(url: URL(string: "http://127.0.0.1:1/other")!, title: "Other")
+        let popup = store.openNewTab(
+            in: opener.identity,
+            url: nil,
+            title: "New Window",
+            activate: true,
+            isStartPage: false,
+            openerTabID: opener.id
+        )
+        XCTAssertFalse(popup.isStartPage, "Blank popup must NOT be treated as native Start Page (A20)")
+        XCTAssertEqual(store.activeTabID, popup.id)
+
+        // A42: Closing the popup returns selection to its opener tab instead of an unrelated neighbor.
+        let result = store.closeTab(id: popup.id)
+        XCTAssertEqual(result?.newlyActiveTabID, opener.id)
+        XCTAssertEqual(store.activeTabID, opener.id)
     }
 }

@@ -385,6 +385,9 @@ public struct URLResolver: URLResolving, Sendable {
         }
 
         guard Self.isValidIPv4Address(host) else {
+            if portString != nil {
+                return .rejected(.malformedURL)
+            }
             return nil
         }
 

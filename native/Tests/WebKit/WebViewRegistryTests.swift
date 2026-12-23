@@ -6,8 +6,27 @@ import XCTest
 
 @MainActor
 final class WebViewRegistryTests: XCTestCase {
+    private var registriesToCleanup: [WebViewRegistry] = []
+
+    override func tearDown() async throws {
+        let registries = registriesToCleanup
+        registriesToCleanup.removeAll()
+        for registry in registries {
+            await registry.removeAllTrackedPersistentStores()
+        }
+        try await super.tearDown()
+    }
+
+    private func makeTrackedRegistry(
+        runtime: RuntimeEnvironment = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+    ) -> WebViewRegistry {
+        let registry = WebViewRegistry(runtime: runtime)
+        registriesToCleanup.append(registry)
+        return registry
+    }
+
     func testSameTabIDReusesExactSameWKWebViewInstance() {
-        let registry = WebViewRegistry()
+        let registry = makeTrackedRegistry()
         let tab = BrowserTab(identity: .space(UUID()))
 
         let first = registry.webView(for: tab)
@@ -22,7 +41,7 @@ final class WebViewRegistryTests: XCTestCase {
     }
 
     func testPerSpacePersistentStoresAndPrivateNonPersistentStoresAreIsolated() async {
-        let registry = WebViewRegistry()
+        let registry = makeTrackedRegistry()
         let spaceA = UUID()
         let spaceB = UUID()
         let privateSession1 = UUID()
@@ -69,7 +88,7 @@ final class WebViewRegistryTests: XCTestCase {
     }
 
     func testInheritedPopupConfigurationIsPreservedVerbatim() {
-        let registry = WebViewRegistry()
+        let registry = makeTrackedRegistry()
         let inherited = WKWebViewConfiguration()
         let customStore = WKWebsiteDataStore.nonPersistent()
         inherited.websiteDataStore = customStore
@@ -86,7 +105,7 @@ final class WebViewRegistryTests: XCTestCase {
     }
 
     func testRemoveWebViewCleansDelegatesObserversAndDeallocatesWKWebView() {
-        let registry = WebViewRegistry()
+        let registry = makeTrackedRegistry()
         let tab = BrowserTab(identity: .space(UUID()))
         weak var weakWebView: WKWebView?
         var cleanupInvoked = false
@@ -112,7 +131,7 @@ final class WebViewRegistryTests: XCTestCase {
     }
 
     func testWebViewHostReattachmentPreservesIdentityDoesNotReloadAndOldHostDoesNotDetachMovedView() {
-        let registry = WebViewRegistry()
+        let registry = makeTrackedRegistry()
         let tab = BrowserTab(identity: .space(UUID()))
         let webView = registry.webView(for: tab)
 
@@ -142,8 +161,13 @@ final class WebViewRegistryTests: XCTestCase {
 
     func testBrowserEnginePolicyRejectionStartPageBoundaryAndCrashRecovery() {
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
-        let registry = WebViewRegistry()
-        let engine = BrowserEngine(runtime: runtime, tabStore: TabStore(), registry: registry)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let engine = BrowserEngine(runtime: runtime, registry: registry)
+
+        XCTAssertTrue(
+            engine.spaces.allSatisfy { !BrowserSpace.productionSeedIDs.contains($0.id) },
+            "Hosted test BrowserEngine must default to disposable Space UUIDs"
+        )
 
         // Disallowed scheme and credential URLs are rejected without navigating.
         let jsRejection = engine.navigate(input: "javascript:alert(1)")
@@ -151,7 +175,7 @@ final class WebViewRegistryTests: XCTestCase {
         XCTAssertEqual(engine.lastRejectionNotice, .disallowedScheme("javascript"))
         XCTAssertTrue(engine.activeTab.isStartPage)
 
-        // Navigation policy checks
+        // Navigation policy checks (pure unit evaluation, zero network calls)
         XCTAssertEqual(engine.navigationPolicy(for: URL(string: "https://example.org"), isMainFrame: true), .allow)
         XCTAssertEqual(engine.navigationPolicy(for: URL(string: "http://127.0.0.1:8766"), isMainFrame: true), .allow)
         XCTAssertEqual(engine.navigationPolicy(for: URL(string: "about:blank"), isMainFrame: true), .allow)
@@ -159,9 +183,9 @@ final class WebViewRegistryTests: XCTestCase {
         XCTAssertEqual(engine.navigationPolicy(for: URL(string: "file:///tmp/test"), isMainFrame: true), .cancel)
         XCTAssertEqual(engine.navigationPolicy(for: URL(string: "https://user:pass@example.org"), isMainFrame: true), .cancel)
 
-        // Start Page -> URL A -> Back -> Start Page -> Forward -> URL A
-        let navResult = engine.navigate(input: "https://example.org/docs")
-        XCTAssertEqual(navResult, .navigate(URL(string: "https://example.org/docs")!))
+        // Start Page -> local loopback URL -> Back -> Start Page (no public internet requests)
+        let navResult = engine.navigate(input: "http://127.0.0.1:1/docs")
+        XCTAssertEqual(navResult, .navigate(URL(string: "http://127.0.0.1:1/docs")!))
         XCTAssertFalse(engine.activeTab.isStartPage)
         XCTAssertTrue(engine.activeTab.hasStartPageBackBoundary)
         XCTAssertTrue(engine.activeTab.effectiveCanGoBack)
@@ -173,7 +197,7 @@ final class WebViewRegistryTests: XCTestCase {
         XCTAssertNil(engine.activeWebView, "activeWebView should be nil while displaying native Start Page")
 
         // Process termination flags visible recovery banner without auto-reloading.
-        engine.navigate(input: "https://example.org/form")
+        engine.navigate(input: "http://127.0.0.1:1/form")
         let activeID = engine.activeTabID
         engine.handleWebContentProcessTerminated(for: activeID)
         XCTAssertTrue(engine.activeTab.isWebContentTerminated)
@@ -187,6 +211,32 @@ final class WebViewRegistryTests: XCTestCase {
         // Cleanup
         engine.closeTab(id: activeID)
         XCTAssertNil(registry.existingWebView(for: activeID))
+    }
+
+    func testTrackedPersistentStoresAreRecordedAndRemovedWithoutTouchingProductionSeeds() async {
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let disposableSpaceA = UUID()
+        let disposableSpaceB = UUID()
+
+        XCTAssertFalse(BrowserSpace.productionSeedIDs.contains(disposableSpaceA))
+        XCTAssertFalse(BrowserSpace.productionSeedIDs.contains(disposableSpaceB))
+        XCTAssertTrue(registry.trackedPersistentStoreIdentifiers.isEmpty)
+
+        let tabA = BrowserTab(identity: .space(disposableSpaceA))
+        let tabB = BrowserTab(identity: .space(disposableSpaceB))
+        _ = registry.webView(for: tabA)
+        _ = registry.webView(for: tabB)
+
+        XCTAssertEqual(registry.trackedPersistentStoreIdentifiers, [disposableSpaceA, disposableSpaceB])
+        XCTAssertEqual(registry.liveWebViewCount, 2)
+        XCTAssertTrue(registry.trackedPersistentStoreIdentifiers.isDisjoint(with: BrowserSpace.productionSeedIDs))
+
+        await registry.removeAllTrackedPersistentStores()
+        XCTAssertEqual(registry.liveWebViewCount, 0)
+        XCTAssertTrue(registry.trackedPersistentStoreIdentifiers.isEmpty)
+        XCTAssertNil(registry.existingWebView(for: tabA.id))
+        XCTAssertNil(registry.existingWebView(for: tabB.id))
     }
 
     func testOnceCompletionInvokesHandlerStrictlyOnce() {
@@ -206,5 +256,20 @@ final class WebViewRegistryTests: XCTestCase {
         XCTAssertFalse(once.isPending)
         XCTAssertEqual(callCount, 1)
         XCTAssertEqual(lastValue, true)
+    }
+
+    func testWebViewConfigurationSetsPublicAppNameWithoutBrowserSpoofing() {
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let config = registry.makeWebViewConfiguration(for: .privateSession(UUID()))
+
+        let appName = config.applicationNameForUserAgent ?? ""
+        XCTAssertTrue(appName.contains("SequoiaBrowser/"), "Expected SequoiaBrowser/<version> in applicationNameForUserAgent")
+        XCTAssertFalse(appName.localizedCaseInsensitiveContains("Safari"))
+        XCTAssertFalse(appName.localizedCaseInsensitiveContains("Chrome"))
+        XCTAssertFalse(appName.localizedCaseInsensitiveContains("Firefox"))
+        XCTAssertFalse(config.preferences.javaScriptCanOpenWindowsAutomatically)
+        XCTAssertTrue(config.preferences.isElementFullscreenEnabled)
+        XCTAssertTrue(config.allowsAirPlayForMediaPlayback)
     }
 }

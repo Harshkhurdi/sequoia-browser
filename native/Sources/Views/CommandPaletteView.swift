@@ -19,6 +19,7 @@ public struct CommandPaletteView: View {
     @State private var query: String = ""
     @State private var selectedIndex: Int = 0
     @State private var asyncResults: [CommandPaletteItem]? = nil
+    @State private var asyncResultsTaskID: String? = nil
     @FocusState private var isInputFocused: Bool
 
     public init(
@@ -45,12 +46,32 @@ public struct CommandPaletteView: View {
     private var theme: SequoiaThemeTokens { SequoiaThemeTokens.tokens(isDark: isDark) }
     private var accentSoft: Color { palette.accentSoft(isDark: isDark) }
 
+    /// Resolves displayed command results without ever returning stale async results from a prior taskID (A17).
+    internal static func resolveDisplayedResults(
+        currentTaskID: String,
+        asyncTaskID: String?,
+        asyncItems: [CommandPaletteItem]?,
+        syncFallback: () -> [CommandPaletteItem]
+    ) -> [CommandPaletteItem] {
+        if let asyncItems, asyncTaskID == currentTaskID {
+            return asyncItems
+        }
+        return syncFallback()
+    }
+
     private var results: [CommandPaletteItem] {
-        asyncResults ?? engine.searchCommands(query: query, openInNewTab: openInNewTab)
+        Self.resolveDisplayedResults(
+            currentTaskID: searchTaskID,
+            asyncTaskID: asyncResultsTaskID,
+            asyncItems: asyncResults,
+            syncFallback: {
+                engine.searchCommands(query: query, openInNewTab: openInNewTab)
+            }
+        )
     }
 
     private var searchTaskID: String {
-        "\(query)|\(openInNewTab)|\(engine.activeSpaceID.uuidString)|\(engine.activeTabID.uuidString)|\(engine.activeVisibleTabs.count)"
+        "\(query)|\(openInNewTab)|\(engine.activeSpaceID.uuidString)|\(engine.activeTabID.uuidString)|\(engine.activeTab.isPrivate)|\(engine.activeVisibleTabs.count)|\(engine.bookmarksForActiveSpace.count)"
     }
 
     public var body: some View {
@@ -112,16 +133,23 @@ public struct CommandPaletteView: View {
         .onAppear {
             selectedIndex = 0
             isInputFocused = true
-            asyncResults = engine.searchCommands(query: query, openInNewTab: openInNewTab)
+            asyncResults = nil
+            asyncResultsTaskID = nil
         }
-        .onChange(of: query) { _, _ in
+        .onChange(of: searchTaskID) { _, _ in
+            // A17: Immediately invalidate any cached async results whenever query, tab, Space,
+            // identity, or openInNewTab changes so Return never executes a stale item.
+            asyncResults = nil
+            asyncResultsTaskID = nil
             selectedIndex = 0
         }
         .task(id: searchTaskID) {
+            let expectedTaskID = searchTaskID
             let currentQuery = query
             let fetched = await engine.searchCommandsAsync(query: currentQuery, openInNewTab: openInNewTab)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, expectedTaskID == searchTaskID else { return }
             asyncResults = fetched
+            asyncResultsTaskID = expectedTaskID
             if selectedIndex >= fetched.count {
                 selectedIndex = 0
             }

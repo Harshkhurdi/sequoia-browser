@@ -1,12 +1,44 @@
+import CryptoKit
 import Foundation
 import GRDB
 
-public enum BrowserDatabaseError: Error, Sendable, Equatable {
+public enum BrowserDatabaseError: Error, Sendable, Equatable, LocalizedError {
+    case openFailure(kind: DatabaseFailureKind, message: String)
     case corruptDatabase(String)
     case walModeUnavailable(String)
     case foreignKeysDisabled
     case corruptBackupFailed(String)
     case invalidRecord(String)
+
+    public var failureKind: DatabaseFailureKind {
+        switch self {
+        case .openFailure(let kind, _):
+            return kind
+        case .corruptDatabase:
+            return .confirmedCorruption
+        case .corruptBackupFailed:
+            return .backupFailed
+        case .walModeUnavailable, .foreignKeysDisabled, .invalidRecord:
+            return .migrationOrSchemaFailure
+        }
+    }
+
+    public var errorDescription: String? {
+        switch self {
+        case .openFailure(_, let message):
+            return message
+        case .corruptDatabase(let detail):
+            return "Database integrity check failed: \(detail)"
+        case .walModeUnavailable(let mode):
+            return "SQLite WAL journal mode is unavailable (observed: \(mode))."
+        case .foreignKeysDisabled:
+            return "SQLite foreign key enforcement could not be enabled."
+        case .corruptBackupFailed(let detail):
+            return "Could not safely back up the corrupt database: \(detail)"
+        case .invalidRecord(let detail):
+            return "Invalid storage record: \(detail)"
+        }
+    }
 }
 
 /// GRDB-backed asynchronous SQLite storage engine implementing Storage Contract B.
@@ -17,8 +49,10 @@ public enum BrowserDatabaseError: Error, Sendable, Equatable {
 /// - Transactional FTS5 index maintenance (`history_fts`, `bookmark_fts`) inside the same write
 ///   transaction as base-table mutations, without SQLite triggers or `trusted_schema`.
 /// - Fixed parameterized FTS5 `MATCH` queries scoped by `spaceId` before ordering and limiting.
-/// - Corrupt database preservation (never silently deletes or overwrites corrupt user data).
-/// - Strict private browsing exclusion (never persists private downloads, tabs, or auth secrets).
+/// - Strict error classification (A01): ONLY confirmed corruption triggers backup & recreation;
+///   transient lock/busy, permission, disk-full/I/O, and migration errors leave healthy DBs untouched.
+/// - Verified SHA-256 backup with rollback across `.sqlite`, `-wal`, and `-shm` (A02).
+/// - Strict private browsing & auth-secret exclusion across history, bookmarks, favorites, tabs, and downloads.
 public actor BrowserDatabase: BrowserStorageManaging {
     public let databaseURL: URL
     public let recoveryNotice: DatabaseRecoveryNotice?
@@ -32,6 +66,63 @@ public actor BrowserDatabase: BrowserStorageManaging {
         runtime.storageDirectoryURL().appendingPathComponent("sequoia.sqlite", isDirectory: false)
     }
 
+    // MARK: - Error Classification (A01)
+
+    /// Classifies an open/migration error to guarantee only `.confirmedCorruption` ever triggers
+    /// backup-and-recreate recovery. Transient busy/locked, permission, I/O, and migration errors
+    /// leave healthy user databases strictly untouched.
+    public static func classifyOpenFailure(_ error: Error) -> DatabaseFailureKind {
+        if let dbError = error as? BrowserDatabaseError {
+            return dbError.failureKind
+        }
+
+        if let grdbError = error as? DatabaseError {
+            switch grdbError.resultCode {
+            case .SQLITE_CORRUPT, .SQLITE_NOTADB:
+                return .confirmedCorruption
+            case .SQLITE_BUSY, .SQLITE_LOCKED:
+                return .busyOrLocked
+            case .SQLITE_PERM, .SQLITE_READONLY, .SQLITE_AUTH, .SQLITE_CANTOPEN:
+                return .permissionOrReadOnly
+            case .SQLITE_FULL, .SQLITE_IOERR, .SQLITE_NOLFS, .SQLITE_NOMEM:
+                return .diskFullOrIO
+            case .SQLITE_ERROR, .SQLITE_SCHEMA, .SQLITE_CONSTRAINT, .SQLITE_MISMATCH, .SQLITE_FORMAT:
+                return .migrationOrSchemaFailure
+            default:
+                return .unknown
+            }
+        }
+
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain {
+            switch nsError.code {
+            case NSFileReadNoPermissionError,
+                 NSFileWriteNoPermissionError,
+                 NSFileWriteVolumeReadOnlyError:
+                return .permissionOrReadOnly
+            case NSFileWriteOutOfSpaceError,
+                 NSFileReadUnknownError,
+                 NSFileWriteUnknownError:
+                return .diskFullOrIO
+            default:
+                break
+            }
+        } else if nsError.domain == NSPOSIXErrorDomain {
+            switch Int32(nsError.code) {
+            case EACCES, EPERM, EROFS:
+                return .permissionOrReadOnly
+            case ENOSPC, EDQUOT, EIO:
+                return .diskFullOrIO
+            case EBUSY, EAGAIN, EDEADLK:
+                return .busyOrLocked
+            default:
+                break
+            }
+        }
+
+        return .unknown
+    }
+
     // MARK: - Initialization & Corrupt Database Recovery
 
     /// Opens and migrates the database at `databaseURL`, verifying WAL mode, foreign keys,
@@ -39,12 +130,14 @@ public actor BrowserDatabase: BrowserStorageManaging {
     public init(
         databaseURL: URL,
         migrator: DatabaseMigrator? = nil,
+        busyTimeoutMs: Int = 5_000,
         fileManager: FileManager = .default
     ) throws {
         let activeMigrator = migrator ?? Self.makeMigrator()
         let pool = try Self.openValidatedPool(
             at: databaseURL,
             migrator: activeMigrator,
+            busyTimeoutMs: busyTimeoutMs,
             fileManager: fileManager
         )
         self.databaseURL = databaseURL
@@ -62,12 +155,16 @@ public actor BrowserDatabase: BrowserStorageManaging {
         self.recoveryNotice = recoveryNotice
     }
 
-    /// Opens the database at `databaseURL`, or—if an existing database file is corrupt—preserves
-    /// the original corrupt file (alongside any `-wal` and `-shm` siblings) at a timestamped backup
-    /// path in the same directory and initializes a clean replacement (or temporary session).
+    /// Opens the database at `databaseURL`, or—ONLY when `.confirmedCorruption` is detected on an
+    /// existing file—preserves the original corrupt file (plus any `-wal`/`-shm` sidecars) with
+    /// verified integrity at a timestamped backup path and initializes a clean replacement.
+    ///
+    /// Non-corruption failures (`.busyOrLocked`, `.permissionOrReadOnly`, `.diskFullOrIO`,
+    /// `.migrationOrSchemaFailure`) NEVER move or modify the database file and are rethrown.
     public static func openOrRecover(
         at databaseURL: URL,
         preferTemporaryFallback: Bool = false,
+        busyTimeoutMs: Int = 5_000,
         fileManager: FileManager = .default
     ) throws -> BrowserDatabase {
         let migrator = makeMigrator()
@@ -75,6 +172,7 @@ public actor BrowserDatabase: BrowserStorageManaging {
             let pool = try openValidatedPool(
                 at: databaseURL,
                 migrator: migrator,
+                busyTimeoutMs: busyTimeoutMs,
                 fileManager: fileManager
             )
             return BrowserDatabase(
@@ -83,8 +181,17 @@ public actor BrowserDatabase: BrowserStorageManaging {
                 recoveryNotice: nil
             )
         } catch let openError {
-            guard fileManager.fileExists(atPath: databaseURL.path) else {
-                throw openError
+            let failureKind = classifyOpenFailure(openError)
+            guard failureKind == .confirmedCorruption,
+                  fileManager.fileExists(atPath: databaseURL.path)
+            else {
+                if let dbError = openError as? BrowserDatabaseError {
+                    throw dbError
+                }
+                throw BrowserDatabaseError.openFailure(
+                    kind: failureKind,
+                    message: openError.localizedDescription
+                )
             }
 
             let backupURL = try preserveCorruptDatabase(at: databaseURL, fileManager: fileManager)
@@ -94,6 +201,7 @@ public actor BrowserDatabase: BrowserStorageManaging {
                     let recoveredPool = try openValidatedPool(
                         at: databaseURL,
                         migrator: migrator,
+                        busyTimeoutMs: busyTimeoutMs,
                         fileManager: fileManager
                     )
                     let notice = DatabaseRecoveryNotice(
@@ -118,6 +226,7 @@ public actor BrowserDatabase: BrowserStorageManaging {
             let tempPool = try openValidatedPool(
                 at: tempURL,
                 migrator: migrator,
+                busyTimeoutMs: busyTimeoutMs,
                 fileManager: fileManager
             )
             let notice = DatabaseRecoveryNotice(
@@ -135,21 +244,23 @@ public actor BrowserDatabase: BrowserStorageManaging {
 
     // MARK: - GRDB Configuration & Migrations
 
-    private static func makeConfiguration() -> Configuration {
+    private static func makeConfiguration(busyTimeoutMs: Int = 5_000) -> Configuration {
+        let clampedMs = max(50, busyTimeoutMs)
         var config = Configuration()
         config.foreignKeysEnabled = true
         config.label = "local.sequoia.browser.sqlite"
+        config.busyMode = .timeout(Double(clampedMs) / 1_000.0)
         // Privacy: never leak statement arguments (URLs, titles, queries) in error descriptions.
         config.publicStatementArguments = false
         config.prepareDatabase { db in
             try db.execute(sql: "PRAGMA foreign_keys = ON")
-            try db.execute(sql: "PRAGMA busy_timeout = 5000")
+            try db.execute(sql: "PRAGMA busy_timeout = \(clampedMs)")
         }
         return config
     }
 
-    /// Builds the full production `DatabaseMigrator` (`v1_initial_schema` + `v2_fts_backfill`)
-    /// with optional additional migrations (used in tests for rollback verification).
+    /// Builds the full production `DatabaseMigrator` (`v1_initial_schema`, `v2_fts_backfill`,
+    /// `v3_saved_tabs_is_pinned`) with optional additional migrations (used in tests for rollback verification).
     public static func makeMigrator(
         extraMigrations: [(String, @Sendable (Database) throws -> Void)] = []
     ) -> DatabaseMigrator {
@@ -157,6 +268,19 @@ public actor BrowserDatabase: BrowserStorageManaging {
 
         migrator.registerMigration("v2_fts_backfill", foreignKeyChecks: .immediate) { db in
             try Self.rebuildFTSIndexesInTransaction(db)
+        }
+
+        // A14: Preserve local pinned tabs (`isPinned == true, pinId == nil`) as well as shared pins.
+        migrator.registerMigration("v3_saved_tabs_is_pinned", foreignKeyChecks: .immediate) { db in
+            try db.execute(sql: """
+                ALTER TABLE saved_tabs
+                ADD COLUMN isPinned INTEGER NOT NULL DEFAULT 0
+                """)
+            try db.execute(sql: """
+                UPDATE saved_tabs
+                SET isPinned = 1
+                WHERE pinId IS NOT NULL
+                """)
         }
 
         for (identifier, migration) in extraMigrations {
@@ -316,20 +440,40 @@ public actor BrowserDatabase: BrowserStorageManaging {
 
     /// Pure read-only pre-flight check executed BEFORE opening SQLite read-write so SQLite
     /// never mutates, truncates, or unlinks corrupt database or `-wal` sidecar files prior to backup.
+    ///
+    /// Permission and I/O errors during inspection are classified accurately (NEVER as corruption).
     private static func validateSQLiteHeadersIfPresent(
         at databaseURL: URL,
         fileManager: FileManager
     ) throws {
         if fileManager.fileExists(atPath: databaseURL.path) {
-            let attributes = try fileManager.attributesOfItem(atPath: databaseURL.path)
-            let fileSize = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+            let fileSize: Int64
+            let header: Data
+            do {
+                let attributes = try fileManager.attributesOfItem(atPath: databaseURL.path)
+                fileSize = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+                if fileSize > 0 {
+                    let handle = try FileHandle(forReadingFrom: databaseURL)
+                    defer { try? handle.close() }
+                    header = try handle.read(upToCount: 16) ?? Data()
+                } else {
+                    header = Data()
+                }
+            } catch {
+                let kind = classifyOpenFailure(error)
+                let resolvedKind: DatabaseFailureKind = (kind == .unknown || kind == .confirmedCorruption)
+                    ? .diskFullOrIO
+                    : kind
+                throw BrowserDatabaseError.openFailure(
+                    kind: resolvedKind,
+                    message: "Unable to read database file: \(error.localizedDescription)"
+                )
+            }
+
             if fileSize > 0 {
                 guard fileSize >= 100 else {
                     throw BrowserDatabaseError.corruptDatabase("Truncated SQLite database header")
                 }
-                let handle = try FileHandle(forReadingFrom: databaseURL)
-                defer { try? handle.close() }
-                let header = try handle.read(upToCount: 16) ?? Data()
                 guard header == sqlite3HeaderMagic else {
                     throw BrowserDatabaseError.corruptDatabase("Invalid SQLite database header")
                 }
@@ -338,15 +482,34 @@ public actor BrowserDatabase: BrowserStorageManaging {
 
         let walURL = URL(fileURLWithPath: databaseURL.path + "-wal")
         if fileManager.fileExists(atPath: walURL.path) {
-            let walAttributes = try fileManager.attributesOfItem(atPath: walURL.path)
-            let walSize = (walAttributes[.size] as? NSNumber)?.int64Value ?? 0
+            let walSize: Int64
+            let walMagic: Data
+            do {
+                let walAttributes = try fileManager.attributesOfItem(atPath: walURL.path)
+                walSize = (walAttributes[.size] as? NSNumber)?.int64Value ?? 0
+                if walSize > 0 {
+                    let walHandle = try FileHandle(forReadingFrom: walURL)
+                    defer { try? walHandle.close() }
+                    walMagic = try walHandle.read(upToCount: 4) ?? Data()
+                } else {
+                    walMagic = Data()
+                }
+            } catch {
+                let kind = classifyOpenFailure(error)
+                let resolvedKind: DatabaseFailureKind = (kind == .unknown || kind == .confirmedCorruption)
+                    ? .diskFullOrIO
+                    : kind
+                throw BrowserDatabaseError.openFailure(
+                    kind: resolvedKind,
+                    message: "Unable to read SQLite WAL sidecar: \(error.localizedDescription)"
+                )
+            }
+
+            // A 0-byte WAL file is valid in SQLite; only non-empty WAL files with invalid headers are corrupt.
             if walSize > 0 {
                 guard walSize >= 32 else {
                     throw BrowserDatabaseError.corruptDatabase("Truncated SQLite WAL sidecar")
                 }
-                let walHandle = try FileHandle(forReadingFrom: walURL)
-                defer { try? walHandle.close() }
-                let walMagic = try walHandle.read(upToCount: 4) ?? Data()
                 guard walMagic == sqliteWALHeaderMagicLE || walMagic == sqliteWALHeaderMagicBE else {
                     throw BrowserDatabaseError.corruptDatabase("Invalid SQLite WAL sidecar header")
                 }
@@ -357,6 +520,7 @@ public actor BrowserDatabase: BrowserStorageManaging {
     private static func openValidatedPool(
         at databaseURL: URL,
         migrator: DatabaseMigrator,
+        busyTimeoutMs: Int,
         fileManager: FileManager
     ) throws -> DatabasePool {
         let parentDirectory = databaseURL.deletingLastPathComponent()
@@ -365,7 +529,10 @@ public actor BrowserDatabase: BrowserStorageManaging {
         // Validate headers read-only before SQLite opens or touches `.sqlite` / `-wal` / `-shm`.
         try validateSQLiteHeadersIfPresent(at: databaseURL, fileManager: fileManager)
 
-        let pool = try DatabasePool(path: databaseURL.path, configuration: makeConfiguration())
+        let pool = try DatabasePool(
+            path: databaseURL.path,
+            configuration: makeConfiguration(busyTimeoutMs: busyTimeoutMs)
+        )
         do {
             // Verify SQLite structural integrity before running migrations.
             let quickCheck: String? = try pool.read { db in
@@ -402,9 +569,12 @@ public actor BrowserDatabase: BrowserStorageManaging {
         }
     }
 
-    private static func preserveCorruptDatabase(
+    /// Backs up the corrupt database and all present sidecars (`-wal`, `-shm`) with exact byte-count
+    /// and SHA-256 verification on copy fallback, rolling back all moves if any sidecar backup fails (A02).
+    internal static func preserveCorruptDatabase(
         at databaseURL: URL,
-        fileManager: FileManager
+        fileManager: FileManager = .default,
+        onBeforeSidecarBackup: (@Sendable (String) throws -> Void)? = nil
     ) throws -> URL {
         let directory = databaseURL.deletingLastPathComponent()
         let ext = databaseURL.pathExtension
@@ -428,33 +598,91 @@ public actor BrowserDatabase: BrowserStorageManaging {
             throw BrowserDatabaseError.corruptBackupFailed("Unable to allocate unique backup path")
         }
 
-        // Preserve original corrupt file (move, or copy as fallback; never delete without backup).
-        do {
-            try fileManager.moveItem(at: databaseURL, to: destinationURL)
-        } catch {
-            try fileManager.copyItem(at: databaseURL, to: destinationURL)
-            guard fileManager.fileExists(atPath: destinationURL.path) else {
-                throw BrowserDatabaseError.corruptBackupFailed("Backup copy verification failed")
-            }
-            try? fileManager.removeItem(at: databaseURL)
-        }
-
-        // Preserve any sibling WAL and SHM files alongside the corrupt backup so the fresh DB starts clean.
+        var itemsToBackup: [(source: URL, destination: URL, sidecarSuffix: String?)] = [
+            (databaseURL, destinationURL, nil),
+        ]
         for sidecarSuffix in ["-wal", "-shm"] {
             let sourceSidecar = URL(fileURLWithPath: databaseURL.path + sidecarSuffix)
-            guard fileManager.fileExists(atPath: sourceSidecar.path) else { continue }
-            let backupSidecar = URL(fileURLWithPath: destinationURL.path + sidecarSuffix)
-            do {
-                try fileManager.moveItem(at: sourceSidecar, to: backupSidecar)
-            } catch {
-                try? fileManager.copyItem(at: sourceSidecar, to: backupSidecar)
-                if fileManager.fileExists(atPath: backupSidecar.path) {
-                    try? fileManager.removeItem(at: sourceSidecar)
-                }
+            if fileManager.fileExists(atPath: sourceSidecar.path) {
+                let backupSidecar = URL(fileURLWithPath: destinationURL.path + sidecarSuffix)
+                itemsToBackup.append((sourceSidecar, backupSidecar, sidecarSuffix))
             }
+        }
+
+        var completedMoves: [(source: URL, destination: URL)] = []
+        do {
+            for item in itemsToBackup {
+                if let sidecarSuffix = item.sidecarSuffix {
+                    try onBeforeSidecarBackup?(sidecarSuffix)
+                }
+                try moveOrVerifiedCopy(
+                    from: item.source,
+                    to: item.destination,
+                    fileManager: fileManager
+                )
+                completedMoves.append((source: item.source, destination: item.destination))
+            }
+        } catch {
+            // Rollback any already-moved files in reverse order so the original DB + sidecars remain intact.
+            for moved in completedMoves.reversed() {
+                try? moveOrVerifiedCopy(
+                    from: moved.destination,
+                    to: moved.source,
+                    fileManager: fileManager
+                )
+            }
+            throw BrowserDatabaseError.corruptBackupFailed(
+                "Backup aborted and original files restored: \(error.localizedDescription)"
+            )
         }
 
         return destinationURL
+    }
+
+    private static func moveOrVerifiedCopy(
+        from sourceURL: URL,
+        to destinationURL: URL,
+        fileManager: FileManager
+    ) throws {
+        do {
+            try fileManager.moveItem(at: sourceURL, to: destinationURL)
+        } catch {
+            // Copy fallback: verify exact byte length AND SHA-256 digest before removing original.
+            let (sourceSize, sourceDigest) = try sha256AndByteCount(of: sourceURL)
+            if fileManager.fileExists(atPath: destinationURL.path) {
+                try fileManager.removeItem(at: destinationURL)
+            }
+            try fileManager.copyItem(at: sourceURL, to: destinationURL)
+            let (destinationSize, destinationDigest) = try sha256AndByteCount(of: destinationURL)
+
+            guard sourceSize == destinationSize, sourceDigest == destinationDigest else {
+                try? fileManager.removeItem(at: destinationURL)
+                throw BrowserDatabaseError.corruptBackupFailed(
+                    "SHA-256 integrity mismatch during backup copy"
+                )
+            }
+
+            try fileManager.removeItem(at: sourceURL)
+        }
+    }
+
+    internal static func sha256AndByteCount(of fileURL: URL) throws -> (Int64, SHA256.Digest) {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+
+        var hasher = SHA256()
+        var totalBytes: Int64 = 0
+        let chunkSize = 64 * 1024
+
+        while true {
+            guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else {
+                break
+            }
+            totalBytes += Int64(chunk.count)
+            hasher.update(data: chunk)
+        }
+
+        return (totalBytes, hasher.finalize())
     }
 
     private static func formattedBackupTimestamp(date: Date = Date()) -> String {
@@ -525,7 +753,7 @@ public actor BrowserDatabase: BrowserStorageManaging {
             let tabRows = try Row.fetchAll(
                 db,
                 sql: """
-                SELECT id, spaceId, pinId, title, url, sortOrder, lastActiveAt
+                SELECT id, spaceId, pinId, isPinned, title, url, sortOrder, lastActiveAt
                 FROM saved_tabs
                 ORDER BY spaceId ASC, sortOrder ASC, id ASC
                 """
@@ -541,12 +769,14 @@ public actor BrowserDatabase: BrowserStorageManaging {
                 }
                 let pinIDString: String? = row["pinId"]
                 let pinID = pinIDString.flatMap(UUID.init(uuidString:))
+                let isPinnedInt: Int = row["isPinned"]
                 let url: String? = row["url"]
                 let lastActiveTimestamp: Double = row["lastActiveAt"]
                 return SavedTabRecord(
                     id: id,
                     spaceID: spaceID,
                     pinID: pinID,
+                    isPinned: (isPinnedInt != 0) || (pinID != nil),
                     title: row["title"],
                     url: url,
                     sortOrder: row["sortOrder"],
@@ -606,17 +836,25 @@ public actor BrowserDatabase: BrowserStorageManaging {
             }
             let persistedSpaceIDs = Set(spacesToPersist.map(\.id))
 
-            // 2. Filter, clean obsolete global_pins, and upsert valid pins.
+            // 2. Filter, sanitize, clean obsolete global_pins, and upsert valid pins.
             var seenPinURLs = Set<String>()
             var validPins: [GlobalPin] = []
             for pin in snapshot.globalPins {
-                guard PrivacyBoundary.isEligibleForSharedPin(url: URL(string: pin.url)) else {
+                guard let parsedURL = URL(string: pin.url),
+                      PrivacyBoundary.isEligibleForSharedPin(url: parsedURL)
+                else {
                     continue
                 }
                 guard seenPinURLs.insert(pin.url).inserted else {
                     continue
                 }
-                validPins.append(pin)
+                let sanitizedPin = GlobalPin(
+                    id: pin.id,
+                    url: pin.url,
+                    title: PrivacyBoundary.sanitizedTitle(pin.title, fallbackURL: parsedURL),
+                    sortOrder: pin.sortOrder
+                )
+                validPins.append(sanitizedPin)
             }
 
             let validPinIDStrings = Set(validPins.map { $0.id.uuidString })
@@ -663,7 +901,7 @@ public actor BrowserDatabase: BrowserStorageManaging {
                 )
             }
 
-            // Prepare validated tabs (keeping stable IDs, valid Space refs, and unique (spaceId, pinId)).
+            // Prepare validated tabs (keeping stable IDs, valid Space refs, isPinned, and unique (spaceId, pinId)).
             var usedSpacePinPairs = Set<String>()
             var tabsToPersist: [SavedTabRecord] = []
             for tab in snapshot.savedTabs {
@@ -677,12 +915,28 @@ public actor BrowserDatabase: BrowserStorageManaging {
                     }
                 }
 
-                // Never persist auth callback secrets to disk.
+                // A06/A45: Never persist auth-secret callback URLs or non-HTTP(S) URLs to disk.
                 let safeURL: String?
                 if let rawURL = tab.url {
-                    safeURL = PrivacyBoundary.containsAuthSecret(inURLString: rawURL) ? nil : rawURL
+                    let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                    safeURL = PrivacyBoundary.isEligibleForPersistence(urlString: trimmed) ? trimmed : nil
                 } else {
                     safeURL = nil
+                }
+
+                let sanitizedTabTitle: String
+                if safeURL == nil && tab.url == nil {
+                    sanitizedTabTitle = PrivacyBoundary.isSensitiveAuthTitle(tab.title)
+                        ? "Start Page"
+                        : (tab.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Start Page" : tab.title)
+                } else if safeURL == nil {
+                    // Tab URL was stripped for privacy (auth secret); do not persist sensitive title either.
+                    sanitizedTabTitle = "Start Page"
+                } else {
+                    sanitizedTabTitle = PrivacyBoundary.sanitizedTitle(
+                        tab.title,
+                        fallbackURL: safeURL.flatMap(URL.init(string:))
+                    )
                 }
 
                 tabsToPersist.append(
@@ -690,7 +944,8 @@ public actor BrowserDatabase: BrowserStorageManaging {
                         id: tab.id,
                         spaceID: tab.spaceID,
                         pinID: resolvedPinID,
-                        title: tab.title,
+                        isPinned: tab.isPinned || (resolvedPinID != nil),
+                        title: sanitizedTabTitle,
                         url: safeURL,
                         sortOrder: tab.sortOrder,
                         lastActiveAt: tab.lastActiveAt
@@ -723,11 +978,12 @@ public actor BrowserDatabase: BrowserStorageManaging {
             for tab in tabsToPersist {
                 try db.execute(
                     sql: """
-                    INSERT INTO saved_tabs(id, spaceId, pinId, title, url, sortOrder, lastActiveAt)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO saved_tabs(id, spaceId, pinId, isPinned, title, url, sortOrder, lastActiveAt)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         spaceId = excluded.spaceId,
                         pinId = excluded.pinId,
+                        isPinned = excluded.isPinned,
                         title = excluded.title,
                         url = excluded.url,
                         sortOrder = excluded.sortOrder,
@@ -737,6 +993,7 @@ public actor BrowserDatabase: BrowserStorageManaging {
                         tab.id.uuidString,
                         tab.spaceID.uuidString,
                         tab.pinID?.uuidString,
+                        tab.isPinned ? 1 : 0,
                         tab.title,
                         tab.url,
                         tab.sortOrder,
@@ -794,8 +1051,10 @@ public actor BrowserDatabase: BrowserStorageManaging {
             return
         }
 
-        let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveTitle = cleanedTitle.isEmpty ? trimmedURL : cleanedTitle
+        let effectiveTitle = PrivacyBoundary.sanitizedTitle(
+            title,
+            fallbackURL: URL(string: trimmedURL)
+        )
         let timestamp = visitedAt.timeIntervalSince1970
 
         try await dbPool.write { db in
@@ -833,6 +1092,47 @@ public actor BrowserDatabase: BrowserStorageManaging {
             try db.execute(
                 sql: "INSERT INTO history_fts(rowid, title, url) VALUES (?, ?, ?)",
                 arguments: [rowID, effectiveTitle, trimmedURL]
+            )
+        }
+    }
+
+    /// Updates ONLY the title of an existing history entry (and refreshes `history_fts`)
+    /// without incrementing `visitCount` (A11).
+    public func updateHistoryTitle(
+        spaceID: UUID,
+        url: String,
+        title: String
+    ) async throws {
+        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard PrivacyBoundary.isEligibleForPersistence(urlString: trimmedURL) else {
+            return
+        }
+
+        let sanitizedTitle = PrivacyBoundary.sanitizedTitle(
+            title,
+            fallbackURL: URL(string: trimmedURL)
+        )
+
+        try await dbPool.write { db in
+            guard let existingID = try Int64.fetchOne(
+                db,
+                sql: "SELECT id FROM history_entries WHERE spaceId = ? AND url = ?",
+                arguments: [spaceID.uuidString, trimmedURL]
+            ) else {
+                return
+            }
+
+            try db.execute(
+                sql: "UPDATE history_entries SET title = ? WHERE id = ?",
+                arguments: [sanitizedTitle, existingID]
+            )
+            try db.execute(
+                sql: "DELETE FROM history_fts WHERE rowid = ?",
+                arguments: [existingID]
+            )
+            try db.execute(
+                sql: "INSERT INTO history_fts(rowid, title, url) VALUES (?, ?, ?)",
+                arguments: [existingID, sanitizedTitle, trimmedURL]
             )
         }
     }
@@ -884,9 +1184,16 @@ public actor BrowserDatabase: BrowserStorageManaging {
         guard !trimmedURL.isEmpty else {
             throw BrowserDatabaseError.invalidRecord("Bookmark URL cannot be empty")
         }
+        guard PrivacyBoundary.isEligibleForPersistence(urlString: trimmedURL) else {
+            throw StorageRuntimeError.rejectedByPrivacyPolicy(
+                URLRejectionReason.authSecretNotPersistable.userMessage
+            )
+        }
 
-        let cleanedTitle = bookmark.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveTitle = cleanedTitle.isEmpty ? trimmedURL : cleanedTitle
+        let effectiveTitle = PrivacyBoundary.sanitizedTitle(
+            bookmark.title,
+            fallbackURL: URL(string: trimmedURL)
+        )
 
         return try await dbPool.write { db in
             let rowID: Int64
@@ -901,23 +1208,30 @@ public actor BrowserDatabase: BrowserStorageManaging {
                     sql: """
                     UPDATE bookmarks
                     SET title = ?, isStartFavorite = ?, sortOrder = ?
-                    WHERE id = ?
+                    WHERE id = ? AND spaceId = ?
                     """,
                     arguments: [
                         effectiveTitle,
                         bookmark.isStartFavorite ? 1 : 0,
                         bookmark.sortOrder,
                         existingID,
+                        bookmark.spaceID.uuidString,
                     ]
                 )
                 rowID = existingID
             } else if let explicitID = bookmark.id,
-                      try Int64.fetchOne(db, sql: "SELECT id FROM bookmarks WHERE id = ?", arguments: [explicitID]) != nil {
+                      try Int64.fetchOne(
+                          db,
+                          sql: "SELECT id FROM bookmarks WHERE id = ? AND spaceId = ?",
+                          arguments: [explicitID, bookmark.spaceID.uuidString]
+                      ) != nil
+            {
+                // A17/A53: Strictly scope updates by BOTH id AND spaceId.
                 try db.execute(
                     sql: """
                     UPDATE bookmarks
                     SET title = ?, url = ?, isStartFavorite = ?, sortOrder = ?
-                    WHERE id = ?
+                    WHERE id = ? AND spaceId = ?
                     """,
                     arguments: [
                         effectiveTitle,
@@ -925,6 +1239,7 @@ public actor BrowserDatabase: BrowserStorageManaging {
                         bookmark.isStartFavorite ? 1 : 0,
                         bookmark.sortOrder,
                         explicitID,
+                        bookmark.spaceID.uuidString,
                     ]
                 )
                 rowID = explicitID
@@ -968,16 +1283,20 @@ public actor BrowserDatabase: BrowserStorageManaging {
         }
     }
 
-    public func deleteBookmark(id: Int64) async throws {
+    /// Deletes a bookmark only if it belongs to `spaceID`, removing its `bookmark_fts` row first (A17/A53).
+    public func deleteBookmark(id: Int64, spaceID: UUID) async throws {
         try await dbPool.write { db in
-            // Always delete FTS row BEFORE deleting the source row.
+            // Always delete FTS row BEFORE deleting the source row, strictly scoped to spaceId.
             try db.execute(
-                sql: "DELETE FROM bookmark_fts WHERE rowid = ?",
-                arguments: [id]
+                sql: """
+                DELETE FROM bookmark_fts
+                WHERE rowid IN (SELECT id FROM bookmarks WHERE id = ? AND spaceId = ?)
+                """,
+                arguments: [id, spaceID.uuidString]
             )
             try db.execute(
-                sql: "DELETE FROM bookmarks WHERE id = ?",
-                arguments: [id]
+                sql: "DELETE FROM bookmarks WHERE id = ? AND spaceId = ?",
+                arguments: [id, spaceID.uuidString]
             )
         }
     }
@@ -1047,10 +1366,16 @@ public actor BrowserDatabase: BrowserStorageManaging {
             for slot in sortedSlots {
                 guard !slot.isEmpty, let rawURL = slot.url else { continue }
                 let trimmedURL = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmedURL.isEmpty, seenURLs.insert(trimmedURL).inserted else { continue }
+                guard PrivacyBoundary.isEligibleForPersistence(urlString: trimmedURL),
+                      seenURLs.insert(trimmedURL).inserted
+                else {
+                    continue
+                }
 
-                let trimmedTitle = slot.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                let effectiveTitle = trimmedTitle.isEmpty ? trimmedURL : trimmedTitle
+                let effectiveTitle = PrivacyBoundary.sanitizedTitle(
+                    slot.title,
+                    fallbackURL: URL(string: trimmedURL)
+                )
 
                 let rowID: Int64
                 if let existingID = try Int64.fetchOne(
@@ -1062,9 +1387,9 @@ public actor BrowserDatabase: BrowserStorageManaging {
                         sql: """
                         UPDATE bookmarks
                         SET title = ?, isStartFavorite = 1, sortOrder = ?
-                        WHERE id = ?
+                        WHERE id = ? AND spaceId = ?
                         """,
-                        arguments: [effectiveTitle, slot.slotIndex, existingID]
+                        arguments: [effectiveTitle, slot.slotIndex, existingID, spaceID.uuidString]
                     )
                     rowID = existingID
                 } else {
@@ -1128,6 +1453,12 @@ public actor BrowserDatabase: BrowserStorageManaging {
         }
 
         let safeFilename = PrivacyBoundary.sanitizeDownloadFilename(download.filename)
+        let safeOrigin: String?
+        if let rawOrigin = download.sourceOrigin {
+            safeOrigin = PrivacyBoundary.sanitizedDownloadOrigin(from: URL(string: rawOrigin))
+        } else {
+            safeOrigin = nil
+        }
 
         try await dbPool.write { db in
             try db.execute(
@@ -1149,7 +1480,7 @@ public actor BrowserDatabase: BrowserStorageManaging {
                     download.id.uuidString,
                     spaceID.uuidString,
                     safeFilename,
-                    download.sourceOrigin,
+                    safeOrigin,
                     download.destinationBookmark,
                     download.totalBytes,
                     download.receivedBytes,
@@ -1213,11 +1544,11 @@ public actor BrowserDatabase: BrowserStorageManaging {
         }
     }
 
-    // MARK: - Privacy Clearing & Space Deletion (FTS Deleted First)
+    // MARK: - Scoped Privacy Clearing & Space Deletion (A05 — FTS Deleted First)
 
-    public func clearSpaceData(spaceID: UUID, clearHistory: Bool, clearDownloads: Bool) async throws {
+    public func clearSpaceData(spaceID: UUID, scope: DataClearingScope) async throws {
         try await dbPool.write { db in
-            if clearHistory {
+            if scope.clearHistory {
                 // Delete FTS index rows BEFORE deleting source history rows.
                 try db.execute(
                     sql: """
@@ -1232,28 +1563,63 @@ public actor BrowserDatabase: BrowserStorageManaging {
                 )
             }
 
-            if clearDownloads {
+            if scope.clearDownloads {
                 try db.execute(
                     sql: "DELETE FROM downloads WHERE spaceId = ?",
+                    arguments: [spaceID.uuidString]
+                )
+            }
+
+            if scope.clearBookmarksAndFavorites {
+                // Delete FTS index rows BEFORE deleting source bookmarks rows.
+                try db.execute(
+                    sql: """
+                    DELETE FROM bookmark_fts
+                    WHERE rowid IN (SELECT id FROM bookmarks WHERE spaceId = ?)
+                    """,
+                    arguments: [spaceID.uuidString]
+                )
+                try db.execute(
+                    sql: "DELETE FROM bookmarks WHERE spaceId = ?",
+                    arguments: [spaceID.uuidString]
+                )
+            }
+
+            if scope.clearSavedTabsAndPins {
+                try db.execute(
+                    sql: "DELETE FROM selected_tabs WHERE spaceId = ?",
+                    arguments: [spaceID.uuidString]
+                )
+                try db.execute(
+                    sql: "DELETE FROM saved_tabs WHERE spaceId = ?",
                     arguments: [spaceID.uuidString]
                 )
             }
         }
     }
 
-    public func clearAllNormalData() async throws {
+    public func clearAllNormalData(scope: DataClearingScope) async throws {
         try await dbPool.write { db in
-            // Delete FTS index entries BEFORE deleting source rows.
-            try db.execute(sql: "DELETE FROM history_fts")
-            try db.execute(sql: "DELETE FROM bookmark_fts")
+            if scope.clearHistory {
+                try db.execute(sql: "DELETE FROM history_fts")
+                try db.execute(sql: "DELETE FROM history_entries")
+            }
 
-            try db.execute(sql: "DELETE FROM history_entries")
-            try db.execute(sql: "DELETE FROM bookmarks")
-            try db.execute(sql: "DELETE FROM downloads")
-            try db.execute(sql: "DELETE FROM selected_tabs")
-            try db.execute(sql: "DELETE FROM saved_tabs")
-            try db.execute(sql: "DELETE FROM global_pins")
-            try db.execute(sql: "DELETE FROM session_state")
+            if scope.clearDownloads {
+                try db.execute(sql: "DELETE FROM downloads")
+            }
+
+            if scope.clearBookmarksAndFavorites {
+                try db.execute(sql: "DELETE FROM bookmark_fts")
+                try db.execute(sql: "DELETE FROM bookmarks")
+            }
+
+            if scope.clearSavedTabsAndPins {
+                try db.execute(sql: "DELETE FROM selected_tabs")
+                try db.execute(sql: "DELETE FROM saved_tabs")
+                try db.execute(sql: "DELETE FROM global_pins")
+                try db.execute(sql: "DELETE FROM session_state")
+            }
         }
     }
 
@@ -1324,6 +1690,11 @@ public actor BrowserDatabase: BrowserStorageManaging {
 
     public func applyMigrations(_ migrator: DatabaseMigrator) throws {
         try migrator.migrate(dbPool)
+    }
+
+    /// Executes a raw read block (intended for targeted benchmark/verification tests).
+    internal func executeTestRead<T: Sendable>(_ value: @Sendable @escaping (Database) throws -> T) async throws -> T {
+        try await dbPool.read(value)
     }
 
     /// Executes a raw write block inside a transaction (intended for targeted migration/backfill tests).

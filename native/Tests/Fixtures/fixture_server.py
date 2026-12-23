@@ -14,11 +14,13 @@ import html
 import json
 import os
 import signal
+import struct
 import sys
 import threading
 import time
 import urllib.parse
 import uuid
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -37,8 +39,72 @@ def escape_js_string(value: str) -> str:
     )
 
 
+def json_for_script(value: Any) -> str:
+    return json.dumps(value).replace("<", "\\u003C").replace(">", "\\u003E")
+
+
 def sanitize_cookie_value(value: str) -> str:
     return urllib.parse.quote(value, safe="-._~")
+
+
+def validate_loopback_origin(raw: str | None) -> str:
+    """Validates an optional loopback origin (`http://127.0.0.1:<port>` or `http://localhost:<port>`)."""
+    if not raw:
+        return ""
+    parsed = urllib.parse.urlsplit(raw.strip())
+    if parsed.scheme != "http":
+        return ""
+    if parsed.hostname not in ("127.0.0.1", "localhost"):
+        return ""
+    if parsed.port is None:
+        return ""
+    return f"http://{parsed.hostname}:{parsed.port}"
+
+
+def validate_safe_redirect(raw: str | None) -> str | None:
+    """Allows only relative `/` paths or loopback `http://127.0.0.1:<port>/...` URLs."""
+    if not raw:
+        return None
+    candidate = raw.strip()
+    if candidate.startswith("/") and not candidate.startswith("//"):
+        return candidate
+    parsed = urllib.parse.urlsplit(candidate)
+    if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost") and parsed.port is not None:
+        return candidate
+    return None
+
+
+def build_silent_wav_bytes(duration_seconds: float = 2.0, sample_rate: int = 8000) -> bytes:
+    """Builds a valid uncompressed 8-bit mono PCM silent WAV buffer (zero external dependencies)."""
+    num_samples = int(duration_seconds * sample_rate)
+    num_channels = 1
+    bits_per_sample = 8
+    byte_rate = sample_rate * num_channels * (bits_per_sample // 8)
+    block_align = num_channels * (bits_per_sample // 8)
+    data_size = num_samples * block_align
+    riff_size = 36 + data_size
+
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        riff_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,  # PCM
+        num_channels,
+        sample_rate,
+        byte_rate,
+        block_align,
+        bits_per_sample,
+        b"data",
+        data_size,
+    )
+    # 8-bit unsigned PCM silence is 0x80.
+    return header + (b"\x80" * data_size)
+
+
+SILENT_WAV_BYTES = build_silent_wav_bytes()
 
 
 class OriginState:
@@ -55,7 +121,7 @@ class OriginState:
             self._total_requests += 1
             self._requests[raw_path] = self._requests.get(raw_path, 0) + 1
             self._load_sequence += 1
-            if method == "POST" and raw_path == "/form-submit":
+            if method == "POST" and raw_path in ("/form-submit", "/auth/idp/submit"):
                 self._post_submissions += 1
             slug = raw_path.strip("/").replace("/", "-") or "home"
             load_id = f"{slug}-{self._load_sequence}-{uuid.uuid4().hex[:8]}"
@@ -113,12 +179,25 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
     def do_HEAD(self) -> None:
         self._handle_request("HEAD")
 
+    def _parse_cookies(self) -> dict[str, str]:
+        raw_cookie = self.headers.get("Cookie", "")
+        if not raw_cookie:
+            return {}
+        jar: SimpleCookie[str] = SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except Exception:
+            return {}
+        return {k: v.value for k, v in jar.items()}
+
     def _handle_request(self, method: str) -> None:
         raw_target = self.path
         if "?" in raw_target:
             raw_path, raw_query = raw_target.split("?", 1)
         else:
             raw_path, raw_query = raw_target, ""
+
+        query_params = urllib.parse.parse_qs(raw_query, keep_blank_values=True)
 
         body_str = ""
         content_length_raw = self.headers.get("Content-Length")
@@ -158,6 +237,8 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
         path_count, total_count, load_id, post_count = state.record_request(method, raw_path)
         label = state.label
         head_only = method == "HEAD"
+
+        # MARK: Existing Phases 1–3 Routes (Preserved Verbatim)
 
         if raw_path == "/":
             self._send_html(self._render_home(label, path_count, total_count, load_id), head_only=head_only)
@@ -287,12 +368,266 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        # MARK: Phase 3.1 Routes (A41, A42, A43, A44, A45, A33, A49)
+
+        # A41 — Browser Identity Echo
+        if raw_path == "/echo-ua":
+            ua = self.headers.get("User-Agent", "")
+            self._send_html(self._render_echo_ua(label, ua, load_id), head_only=head_only)
+            return
+
+        # A42 — OAuth Popup Lifecycle Fixtures
+        if raw_path == "/auth/opener":
+            idp_origin = validate_loopback_origin(query_params.get("idpOrigin", [None])[0])
+            autoclose = query_params.get("autoclose", ["0"])[0] == "1"
+            self._send_html(
+                self._render_auth_opener(label, idp_origin, autoclose, load_id),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/auth/idp/direct":
+            autoclose = query_params.get("autoclose", ["0"])[0] == "1"
+            token = query_params.get("token", ["direct"])[0] or "direct"
+            return_to = validate_safe_redirect(query_params.get("returnTo", [None])[0])
+            if query_params.get("auto", [None])[0] == "complete":
+                qs = urllib.parse.urlencode(
+                    {k: v for k, v in [("token", token), ("autoclose", "1" if autoclose else "0"), ("returnTo", return_to or "")] if v}
+                )
+                self._send_redirect(302, f"/auth/idp/complete?{qs}", head_only=head_only)
+                return
+            self._send_html(
+                self._render_auth_idp_direct(label, token, autoclose, return_to, load_id),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/auth/idp/login":
+            autoclose = query_params.get("autoclose", ["0"])[0] == "1"
+            token = query_params.get("token", ["login"])[0] or "login"
+            return_to = validate_safe_redirect(query_params.get("returnTo", [None])[0])
+            if query_params.get("chain", ["0"])[0] == "1":
+                params = [("token", token), ("autoclose", "1" if autoclose else "0")]
+                if return_to:
+                    params.append(("returnTo", return_to))
+                qs = urllib.parse.urlencode(params)
+                self._send_redirect(302, f"/auth/idp/consent?{qs}", head_only=head_only)
+                return
+            self._send_html(
+                self._render_auth_idp_login(label, token, autoclose, return_to, load_id),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/auth/idp/consent":
+            autoclose = query_params.get("autoclose", ["0"])[0] == "1"
+            token = query_params.get("token", ["consent"])[0] or "consent"
+            return_to = validate_safe_redirect(query_params.get("returnTo", [None])[0])
+            safe_token = sanitize_cookie_value(token)
+            cookie_header = (
+                "Set-Cookie",
+                f"sequoia_auth_session=SYNTHETIC_OK_{safe_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600",
+            )
+            params = [("token", token), ("autoclose", "1" if autoclose else "0")]
+            if return_to:
+                params.append(("returnTo", return_to))
+            qs = urllib.parse.urlencode(params)
+            self._send_redirect(
+                302,
+                f"/auth/idp/complete?{qs}",
+                extra_headers=[cookie_header],
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/auth/idp/submit":
+            if method != "POST":
+                self._send_html(
+                    self._render_auth_idp_submit_get(label, post_count, load_id),
+                    head_only=head_only,
+                )
+                return
+            form_data = urllib.parse.parse_qs(body_str, keep_blank_values=True)
+            token = form_data.get("token", query_params.get("token", ["post"]))[0] or "post"
+            autoclose = form_data.get("autoclose", query_params.get("autoclose", ["0"]))[0] == "1"
+            raw_return = form_data.get("returnTo", query_params.get("returnTo", [None]))[0]
+            return_to = validate_safe_redirect(raw_return)
+            safe_token = sanitize_cookie_value(token)
+            cookie_header = (
+                "Set-Cookie",
+                f"sequoia_auth_session=SYNTHETIC_OK_{safe_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600",
+            )
+            if return_to:
+                destination = return_to
+            else:
+                qs = urllib.parse.urlencode({"token": token, "autoclose": "1" if autoclose else "0"})
+                destination = f"/auth/idp/complete?{qs}"
+            self._send_redirect(
+                303,
+                destination,
+                extra_headers=[cookie_header],
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/auth/idp/complete":
+            autoclose = query_params.get("autoclose", ["0"])[0] == "1"
+            token = query_params.get("token", ["complete"])[0] or "complete"
+            cookies = self._parse_cookies()
+            extra_headers: list[tuple[str, str]] = []
+            if "sequoia_auth_session" not in cookies:
+                safe_token = sanitize_cookie_value(token)
+                extra_headers.append(
+                    (
+                        "Set-Cookie",
+                        f"sequoia_auth_session=SYNTHETIC_OK_{safe_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600",
+                    )
+                )
+            self._send_html(
+                self._render_auth_idp_complete(label, token, autoclose, load_id),
+                extra_headers=extra_headers,
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/auth/idp/cancel":
+            autoclose = query_params.get("autoclose", ["1"])[0] != "0"
+            self._send_html(
+                self._render_auth_idp_cancel(label, autoclose, load_id),
+                head_only=head_only,
+            )
+            return
+
+        # A43 & A44 — Multi-Origin Cookie Persistence & Redirect Chains
+        if raw_path == "/auth/session-check":
+            cookies = self._parse_cookies()
+            session_val = cookies.get("sequoia_auth_session", "")
+            self._send_html(
+                self._render_auth_session_check(label, session_val, load_id),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/auth/logout":
+            next_target = validate_safe_redirect(query_params.get("next", ["/auth/session-check"])[0])
+            destination = next_target or "/auth/session-check"
+            clear_cookie = (
+                "Set-Cookie",
+                "sequoia_auth_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+            )
+            self._send_redirect(
+                302,
+                destination,
+                extra_headers=[clear_cookie],
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/auth/fullpage-start":
+            idp_origin = validate_loopback_origin(query_params.get("idpOrigin", [None])[0])
+            token = query_params.get("token", ["fullpage"])[0] or "fullpage"
+            client_callback = f"{self.server.base_url}/auth/fullpage-callback?{urllib.parse.urlencode({'token': token})}"
+            idp_query = urllib.parse.urlencode({"token": token, "returnTo": client_callback})
+            destination = f"{idp_origin}/auth/idp/login?{idp_query}"
+            self._send_redirect(302, destination, head_only=head_only)
+            return
+
+        if raw_path == "/auth/fullpage-callback":
+            token = query_params.get("token", ["fullpage"])[0] or "fullpage"
+            safe_token = sanitize_cookie_value(token)
+            cookie_header = (
+                "Set-Cookie",
+                f"sequoia_auth_session=SYNTHETIC_OK_{safe_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600",
+            )
+            self._send_redirect(
+                302,
+                "/dashboard",
+                extra_headers=[cookie_header],
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/dashboard":
+            cookies = self._parse_cookies()
+            session_val = cookies.get("sequoia_auth_session", "")
+            self._send_html(
+                self._render_dashboard(label, session_val, path_count, load_id),
+                head_only=head_only,
+            )
+            return
+
+        # A45 — Synthetic Auth-Secret Callback Canaries
+        if raw_path == "/oauth/callback":
+            if query_params.get("redirect", [None])[0] == "dashboard":
+                self._send_redirect(302, "/dashboard", head_only=head_only)
+                return
+            sensitive_title = query_params.get("sensitiveTitle", ["0"])[0] == "1"
+            self._send_html(
+                self._render_oauth_callback(label, raw_target, raw_query, sensitive_title, load_id),
+                head_only=head_only,
+            )
+            return
+
+        # A33 — Silent HTML5 Media Playback Continuity Fixture
+        if raw_path == "/silent.wav":
+            self._send_wav_with_range(head_only=head_only)
+            return
+
+        if raw_path == "/media-continuity":
+            self._send_html(
+                self._render_media_continuity(label, path_count, load_id),
+                head_only=head_only,
+            )
+            return
+
+        # A49 — Phase 4 Prep Fixture (Unsolicited Sign-In Prompt vs Intentional Login)
+        if raw_path == "/auth/prompt-vs-button":
+            idp_origin = validate_loopback_origin(query_params.get("idpOrigin", [None])[0])
+            self._send_html(
+                self._render_auth_prompt_vs_button(label, idp_origin, load_id),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/auth/unsolicited-prompt-frame":
+            self._send_html(
+                self._render_unsolicited_prompt_frame(label, load_id),
+                head_only=head_only,
+            )
+            return
+
         doc = (
             "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
             "<title>404 Not Found</title></head>"
             f"<body><h1>404 Not Found</h1><p id='missing-path'>{html.escape(raw_target)}</p></body></html>"
         )
         self._send_html(doc, status=404, head_only=head_only)
+
+    # MARK: - Response Senders
+
+    def _send_redirect(
+        self,
+        status: int,
+        location: str,
+        extra_headers: list[tuple[str, str]] | None = None,
+        head_only: bool = False,
+    ) -> None:
+        headers: list[tuple[str, str]] = [("Location", location)]
+        if extra_headers:
+            headers.extend(extra_headers)
+        esc_loc = html.escape(location)
+        doc = (
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<title>Redirecting</title></head>"
+            f"<body><p>Redirecting to <a href='{esc_loc}'>{esc_loc}</a></p></body></html>"
+        )
+        self._send_bytes(
+            status,
+            doc.encode("utf-8"),
+            content_type="text/html; charset=utf-8",
+            extra_headers=headers,
+            head_only=head_only,
+        )
 
     def _send_html(
         self,
@@ -334,6 +669,41 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
 
+    def _send_wav_with_range(self, head_only: bool) -> None:
+        data = SILENT_WAV_BYTES
+        total = len(data)
+        range_header = self.headers.get("Range")
+        if range_header and range_header.startswith("bytes="):
+            spec = range_header[len("bytes=") :].split(",", 1)[0].strip()
+            parts = spec.split("-", 1)
+            try:
+                start = int(parts[0]) if parts[0] else 0
+                end = int(parts[1]) if len(parts) > 1 and parts[1] else total - 1
+            except ValueError:
+                start, end = 0, total - 1
+            start = max(0, min(start, total - 1))
+            end = max(start, min(end, total - 1))
+            chunk = data[start : end + 1]
+            self._send_bytes(
+                206,
+                chunk,
+                content_type="audio/wav",
+                extra_headers=[
+                    ("Accept-Ranges", "bytes"),
+                    ("Content-Range", f"bytes {start}-{end}/{total}"),
+                ],
+                head_only=head_only,
+            )
+            return
+
+        self._send_bytes(
+            200,
+            data,
+            content_type="audio/wav",
+            extra_headers=[("Accept-Ranges", "bytes")],
+            head_only=head_only,
+        )
+
     def _send_slow_download(self, head_only: bool) -> None:
         chunk_count = 40
         chunk_payload = b"A" * 1024
@@ -358,7 +728,7 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
 
-    # MARK: - HTML Renderers
+    # MARK: - HTML Renderers (Phases 1–3)
 
     def _render_home(self, label: str, path_count: int, total_count: int, load_id: str) -> str:
         esc_label = html.escape(label)
@@ -388,6 +758,11 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
       <li><a href="/download/sample.txt">Download Sample</a></li>
       <li><a href="/download/unsafe-name">Download Unsafe Name</a></li>
       <li><a href="/find-page">Find Page</a></li>
+      <li><a href="/echo-ua">Echo User-Agent</a></li>
+      <li><a href="/auth/opener">OAuth Opener</a></li>
+      <li><a href="/auth/session-check">Auth Session Check</a></li>
+      <li><a href="/media-continuity">Media Continuity</a></li>
+      <li><a href="/auth/prompt-vs-button">Prompt vs Button</a></li>
     </ul>
   </nav>
 </body>
@@ -760,6 +1135,437 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
       window.localStorage.setItem('sequoia_canary', token);
     }})();
   </script>
+</body>
+</html>
+"""
+
+    # MARK: - HTML Renderers (Phase 3.1: A41, A42, A43, A44, A45, A33, A49)
+
+    def _render_echo_ua(self, label: str, ua: str, load_id: str) -> str:
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Echo User-Agent</title>
+</head>
+<body data-server-label="{html.escape(label)}">
+  <h1>Echo User-Agent</h1>
+  <pre id="ua">{html.escape(ua)}</pre>
+  <p>Load ID: <span id="load-id">{html.escape(load_id)}</span></p>
+  <script id="ua-json" type="application/json">{json_for_script({"userAgent": ua})}</script>
+  <script>
+    window.__receivedUA = {json_for_script(ua)};
+  </script>
+</body>
+</html>
+"""
+
+    def _render_auth_opener(
+        self, label: str, idp_origin: str, autoclose: bool, load_id: str
+    ) -> str:
+        default_query = "?autoclose=1" if autoclose else ""
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Synthetic OAuth Opener</title>
+</head>
+<body data-server-label="{html.escape(label)}">
+  <h1>Synthetic OAuth Opener</h1>
+  <p>Load ID: <span id="load-id">{html.escape(load_id)}</span></p>
+  <p>Configured IdP Origin: <span id="idp-origin">{html.escape(idp_origin or "same-origin")}</span></p>
+  <p>Auth Status: <span id="auth-status">idle</span></p>
+  <pre id="auth-result"></pre>
+
+  <div>
+    <button id="btn-direct" type="button">Direct Popup</button>
+    <button id="btn-blank-immediate" type="button">Blank Immediate Popup</button>
+    <button id="btn-blank-delayed" type="button">Blank Delayed Popup</button>
+    <button id="btn-redirect-chain" type="button">Redirect Chain Popup</button>
+    <button id="btn-cancel" type="button">Cancel Popup</button>
+  </div>
+
+  <script>
+    (function () {{
+      const idpOrigin = {json_for_script(idp_origin)};
+      const defaultQuery = {json_for_script(default_query)};
+      window.__oauthMessage = null;
+      window.__oauthMessageOrigin = null;
+      window.__oauthMessages = [];
+      window.__lastAuthPopup = null;
+
+      window.addEventListener('message', function (event) {{
+        window.__oauthMessage = event.data;
+        window.__oauthMessageOrigin = event.origin;
+        window.__oauthMessages.push({{ data: event.data, origin: event.origin }});
+        document.getElementById('auth-result').textContent = JSON.stringify(event.data);
+        document.getElementById('auth-status').textContent =
+          (event.data && event.data.status) ? String(event.data.status) : 'received';
+      }});
+
+      function buildURL(path, extraQuery) {{
+        const q = extraQuery !== undefined ? extraQuery : defaultQuery;
+        if (!q) return idpOrigin + path;
+        const sep = path.includes('?') ? '&' : '?';
+        const cleanQ = q.startsWith('?') || q.startsWith('&') ? q.slice(1) : q;
+        return idpOrigin + path + (cleanQ ? (sep + cleanQ) : '');
+      }}
+
+      window.openDirectAuthPopup = function (extraQuery) {{
+        const w = window.open(buildURL('/auth/idp/direct', extraQuery), 'auth_direct', 'width=500,height=600');
+        window.__lastAuthPopup = w;
+        return w !== null;
+      }};
+
+      window.openBlankImmediateAuthPopup = function (extraQuery) {{
+        const w = window.open('', 'auth_blank', 'width=500,height=600');
+        window.__lastAuthPopup = w;
+        if (w) {{
+          w.location.href = buildURL('/auth/idp/login', extraQuery);
+        }}
+        return w !== null;
+      }};
+
+      window.openBlankDelayedAuthPopup = function (delayMs, extraQuery) {{
+        const w = window.open('', 'auth_delayed', 'width=500,height=600');
+        window.__lastAuthPopup = w;
+        setTimeout(function () {{
+          if (w && !w.closed) {{
+            w.location.href = buildURL('/auth/idp/login', extraQuery);
+          }}
+        }}, typeof delayMs === 'number' ? delayMs : 120);
+        return w !== null;
+      }};
+
+      window.openRedirectChainAuthPopup = function (extraQuery) {{
+        const q = extraQuery ? ('chain=1&' + extraQuery.replace(/^[?&]/, '')) : (defaultQuery ? ('chain=1&' + defaultQuery.slice(1)) : 'chain=1');
+        const w = window.open(buildURL('/auth/idp/login', q), 'auth_chain', 'width=500,height=600');
+        window.__lastAuthPopup = w;
+        return w !== null;
+      }};
+
+      window.openCancelAuthPopup = function (extraQuery) {{
+        const w = window.open(buildURL('/auth/idp/cancel', extraQuery), 'auth_cancel', 'width=500,height=600');
+        window.__lastAuthPopup = w;
+        return w !== null;
+      }};
+
+      document.getElementById('btn-direct').addEventListener('click', function () {{ window.openDirectAuthPopup(); }});
+      document.getElementById('btn-blank-immediate').addEventListener('click', function () {{ window.openBlankImmediateAuthPopup(); }});
+      document.getElementById('btn-blank-delayed').addEventListener('click', function () {{ window.openBlankDelayedAuthPopup(120); }});
+      document.getElementById('btn-redirect-chain').addEventListener('click', function () {{ window.openRedirectChainAuthPopup(); }});
+      document.getElementById('btn-cancel').addEventListener('click', function () {{ window.openCancelAuthPopup(); }});
+    }})();
+  </script>
+</body>
+</html>
+"""
+
+    def _render_auth_idp_direct(
+        self, label: str, token: str, autoclose: bool, return_to: str | None, load_id: str
+    ) -> str:
+        qs_complete = urllib.parse.urlencode(
+            {k: v for k, v in [("token", token), ("autoclose", "1" if autoclose else "0")] if v}
+        )
+        qs_consent = urllib.parse.urlencode(
+            {k: v for k, v in [("token", token), ("autoclose", "1" if autoclose else "0"), ("returnTo", return_to or "")] if v}
+        )
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Synthetic IdP Direct</title>
+</head>
+<body data-server-label="{html.escape(label)}">
+  <h1>Synthetic IdP Direct</h1>
+  <p>Load ID: <span id="load-id">{html.escape(load_id)}</span></p>
+  <p>Has opener: <span id="has-opener"></span></p>
+  <form id="idp-login-form" method="POST" action="/auth/idp/submit">
+    <input type="hidden" name="token" value="{html.escape(token)}" />
+    <input type="hidden" name="autoclose" value="{"1" if autoclose else "0"}" />
+    <input type="hidden" name="returnTo" value="{html.escape(return_to or "")}" />
+    <button id="idp-submit-btn" type="submit">Approve &amp; Sign In</button>
+  </form>
+  <p><a id="idp-consent-link" href="/auth/idp/consent?{html.escape(qs_consent)}">Consent Redirect Chain</a></p>
+  <p><a id="idp-complete-link" href="/auth/idp/complete?{html.escape(qs_complete)}">Complete Directly</a></p>
+  <p><a id="idp-cancel-link" href="/auth/idp/cancel">Cancel</a></p>
+  <script>
+    document.getElementById('has-opener').textContent = String(window.opener !== null);
+  </script>
+</body>
+</html>
+"""
+
+    def _render_auth_idp_login(
+        self, label: str, token: str, autoclose: bool, return_to: str | None, load_id: str
+    ) -> str:
+        qs_consent = urllib.parse.urlencode(
+            {k: v for k, v in [("token", token), ("autoclose", "1" if autoclose else "0"), ("returnTo", return_to or "")] if v}
+        )
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Synthetic IdP Login</title>
+</head>
+<body data-server-label="{html.escape(label)}">
+  <h1>Synthetic IdP Login</h1>
+  <p>Load ID: <span id="load-id">{html.escape(load_id)}</span></p>
+  <p>Has opener: <span id="has-opener"></span></p>
+  <form id="idp-login-form" method="POST" action="/auth/idp/submit">
+    <input id="idp-user" name="user" type="text" value="synthetic-tester" />
+    <input type="hidden" name="token" value="{html.escape(token)}" />
+    <input type="hidden" name="autoclose" value="{"1" if autoclose else "0"}" />
+    <input type="hidden" name="returnTo" value="{html.escape(return_to or "")}" />
+    <button id="idp-submit-btn" type="submit">Sign In</button>
+  </form>
+  <p><a id="idp-consent-link" href="/auth/idp/consent?{html.escape(qs_consent)}">Continue via Consent Redirect</a></p>
+  <p><a id="idp-cancel-link" href="/auth/idp/cancel">Cancel Sign In</a></p>
+  <script>
+    document.getElementById('has-opener').textContent = String(window.opener !== null);
+  </script>
+</body>
+</html>
+"""
+
+    def _render_auth_idp_submit_get(self, label: str, post_count: int, load_id: str) -> str:
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>IdP Submit GET</title>
+</head>
+<body data-server-label="{html.escape(label)}">
+  <h1>IdP Submit GET</h1>
+  <p>POST submissions: <span id="post-count">{post_count}</span></p>
+  <p>Load ID: <span id="load-id">{html.escape(load_id)}</span></p>
+</body>
+</html>
+"""
+
+    def _render_auth_idp_complete(
+        self, label: str, token: str, autoclose: bool, load_id: str
+    ) -> str:
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Synthetic IdP Complete</title>
+</head>
+<body data-server-label="{html.escape(label)}">
+  <h1>Synthetic IdP Complete</h1>
+  <p>Load ID: <span id="load-id">{html.escape(load_id)}</span></p>
+  <p>Token: <span id="auth-token">{html.escape(token)}</span></p>
+  <p>Has opener: <span id="has-opener"></span></p>
+  <p>Posted message: <span id="posted-message">false</span></p>
+  <script>
+    (function () {{
+      const hasOpener = window.opener !== null;
+      document.getElementById('has-opener').textContent = String(hasOpener);
+      if (hasOpener) {{
+        window.opener.postMessage({{
+          status: 'ok',
+          user: 'synthetic-tester',
+          token: {json_for_script(token)},
+          origin: window.location.origin
+        }}, '*');
+        document.getElementById('posted-message').textContent = 'true';
+      }}
+      if ({json_for_script(autoclose)}) {{
+        setTimeout(function () {{ window.close(); }}, 50);
+      }}
+    }})();
+  </script>
+</body>
+</html>
+"""
+
+    def _render_auth_idp_cancel(self, label: str, autoclose: bool, load_id: str) -> str:
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Synthetic IdP Cancelled</title>
+</head>
+<body data-server-label="{html.escape(label)}">
+  <h1>Synthetic IdP Cancelled</h1>
+  <p>Load ID: <span id="load-id">{html.escape(load_id)}</span></p>
+  <p>Has opener: <span id="has-opener"></span></p>
+  <script>
+    (function () {{
+      const hasOpener = window.opener !== null;
+      document.getElementById('has-opener').textContent = String(hasOpener);
+      if (hasOpener) {{
+        window.opener.postMessage({{
+          status: 'cancelled',
+          error: 'access_denied',
+          origin: window.location.origin
+        }}, '*');
+      }}
+      if ({json_for_script(autoclose)}) {{
+        setTimeout(function () {{ window.close(); }}, 50);
+      }}
+    }})();
+  </script>
+</body>
+</html>
+"""
+
+    def _render_auth_session_check(self, label: str, session_val: str, load_id: str) -> str:
+        status_text = f"AUTH=YES:{session_val}" if session_val else "AUTH=NO"
+        esc_status = html.escape(status_text)
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Session Check</title>
+</head>
+<body data-server-label="{html.escape(label)}">
+  <h1>Session Check</h1>
+  <p id="session-status">{esc_status}</p>
+  <p>Load ID: <span id="load-id">{html.escape(load_id)}</span></p>
+</body>
+</html>
+"""
+
+    def _render_dashboard(
+        self, label: str, session_val: str, path_count: int, load_id: str
+    ) -> str:
+        status_text = f"AUTH=YES:{session_val}" if session_val else "AUTH=NO"
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Synthetic Dashboard</title>
+</head>
+<body data-server-label="{html.escape(label)}">
+  <h1>Synthetic Dashboard</h1>
+  <p id="session-status">{html.escape(status_text)}</p>
+  <p>Request count: <span id="request-count">{path_count}</span></p>
+  <p>Load ID: <span id="load-id">{html.escape(load_id)}</span></p>
+</body>
+</html>
+"""
+
+    def _render_oauth_callback(
+        self,
+        label: str,
+        raw_target: str,
+        raw_query: str,
+        sensitive_title: bool,
+        load_id: str,
+    ) -> str:
+        title = "Bearer eyJhbGciOiJIUzI1NiJ9.CANARY" if sensitive_title else "OAuth Callback"
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{html.escape(title)}</title>
+</head>
+<body data-server-label="{html.escape(label)}">
+  <h1>OAuth Callback</h1>
+  <p>Raw target: <span id="callback-target">{html.escape(raw_target)}</span></p>
+  <p>Raw query: <span id="callback-query">{html.escape(raw_query)}</span></p>
+  <p>Fragment: <span id="callback-hash"></span></p>
+  <p>Load ID: <span id="load-id">{html.escape(load_id)}</span></p>
+  <p><a id="continue-dashboard" href="/dashboard">Continue to Dashboard</a></p>
+  <script>
+    document.getElementById('callback-hash').textContent = window.location.hash;
+  </script>
+</body>
+</html>
+"""
+
+    def _render_media_continuity(self, label: str, path_count: int, load_id: str) -> str:
+        load_token = f"media-{load_id}"
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Media Continuity Fixture</title>
+  <style>
+    body {{ font-family: -apple-system, sans-serif; margin: 24px; }}
+    #tall-spacer {{ height: 3000px; background: linear-gradient(#f0f4f8, #d9e2ec); }}
+  </style>
+</head>
+<body data-server-label="{html.escape(label)}">
+  <h1>Media Continuity Fixture</h1>
+  <p>Load Token: <span id="load-token">{html.escape(load_token)}</span></p>
+  <p>Load ID: <span id="load-id">{html.escape(load_id)}</span></p>
+  <p>Request count: <span id="request-count">{path_count}</span></p>
+  <label for="draft">Draft:</label>
+  <input id="draft" name="draft" type="text" value="" autocomplete="off" />
+  <audio id="player" src="/silent.wav" loop muted playsinline autoplay preload="auto"></audio>
+  <div id="tall-spacer"></div>
+  <p id="bottom-marker">End of Media Continuity Fixture</p>
+  <script>
+    window.__loadToken = {json_for_script(load_token)};
+    window.__isPlaying = function () {{
+      const p = document.getElementById('player');
+      return Boolean(p && !p.paused && !p.ended && p.readyState >= 2);
+    }};
+    window.__currentTime = function () {{
+      const p = document.getElementById('player');
+      return p ? p.currentTime : 0;
+    }};
+    window.__startPlayback = function () {{
+      const p = document.getElementById('player');
+      if (!p) return Promise.resolve(false);
+      p.muted = true;
+      return p.play().then(function () {{ return true; }}).catch(function () {{ return false; }});
+    }};
+  </script>
+</body>
+</html>
+"""
+
+    def _render_auth_prompt_vs_button(
+        self, label: str, idp_origin: str, load_id: str
+    ) -> str:
+        login_href = f"{idp_origin}/auth/idp/login"
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Prompt vs Button Fixture</title>
+  <style>
+    #unsolicited-signin-overlay {{
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      width: 280px;
+      border: 1px solid #cbd5e1;
+      background: #ffffff;
+      padding: 12px;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+    }}
+  </style>
+</head>
+<body data-server-label="{html.escape(label)}">
+  <h1>Third-Party App</h1>
+  <p>Load ID: <span id="load-id">{html.escape(load_id)}</span></p>
+
+  <div id="unsolicited-signin-overlay" data-unsolicited-signin-prompt="true" role="dialog" aria-label="One-tap sign-in">
+    <p>Unsolicited One-Tap Sign-In Prompt</p>
+    <iframe id="unsolicited-signin-frame" data-unsolicited-signin-prompt="true" src="/auth/unsolicited-prompt-frame" width="240" height="64"></iframe>
+  </div>
+
+  <p>
+    <a id="intentional-signin-btn" data-intentional-signin="true" href="{html.escape(login_href)}">Sign in with Synthetic Provider</a>
+  </p>
+</body>
+</html>
+"""
+
+    def _render_unsolicited_prompt_frame(self, label: str, load_id: str) -> str:
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Unsolicited Prompt Frame</title>
+</head>
+<body data-server-label="{html.escape(label)}" data-unsolicited-signin-prompt="true">
+  <p id="prompt-frame-text">Synthetic unsolicited one-tap prompt ({html.escape(load_id)})</p>
 </body>
 </html>
 """

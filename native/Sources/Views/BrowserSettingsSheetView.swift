@@ -13,10 +13,11 @@ public struct BrowserSettingsSheetView: View {
     public let onDismiss: () -> Void
 
     @State private var customTemplateDraft: String = ""
+    @State private var clearingScope = DataClearingScope()
     @State private var isConfirmingClearSpace = false
     @State private var isConfirmingClearAll = false
     @State private var isClearingData = false
-    @State private var clearCompletionNotice: String?
+    @State private var lastClearResult: DataClearingResult?
 
     public init(
         engine: BrowserEngine,
@@ -131,19 +132,15 @@ public struct BrowserSettingsSheetView: View {
             Button("Cancel", role: .cancel) {}
             Button("Clear Space Data", role: .destructive) {
                 isClearingData = true
-                let spaceName = engine.activeSpace.name
+                let scopeSnapshot = clearingScope
                 Task { @MainActor in
-                    await engine.clearCurrentSpaceData(
-                        clearHistory: true,
-                        clearSiteData: true,
-                        clearDownloads: true
-                    )
+                    let result = await engine.clearCurrentSpaceData(scope: scopeSnapshot)
                     isClearingData = false
-                    clearCompletionNotice = "Cleared history, site data, and download records for \(spaceName)."
+                    lastClearResult = result
                 }
             }
         } message: {
-            Text("This removes browsing history, cookies, cached site data, and download records for the \(engine.activeSpace.name) Space. Your downloaded files on disk will not be deleted.")
+            Text(clearConfirmationMessage(forAllSpaces: false))
         }
         .alert(
             "Clear All Local Browsing Data?",
@@ -152,14 +149,15 @@ public struct BrowserSettingsSheetView: View {
             Button("Cancel", role: .cancel) {}
             Button("Clear All Data", role: .destructive) {
                 isClearingData = true
+                let scopeSnapshot = clearingScope
                 Task { @MainActor in
-                    await engine.clearAllBrowsingData()
+                    let result = await engine.clearAllBrowsingData(scope: scopeSnapshot)
                     isClearingData = false
-                    clearCompletionNotice = "Cleared local browsing history, site data, and download records across all normal Spaces."
+                    lastClearResult = result
                 }
             }
         } message: {
-            Text("This removes browsing history, cookies, cached site data, and download records across all normal Spaces. Your downloaded files on disk will not be deleted.")
+            Text(clearConfirmationMessage(forAllSpaces: true))
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Browser Settings")
@@ -554,13 +552,18 @@ public struct BrowserSettingsSheetView: View {
             }
 
             if settings.searchProvider.engine == .custom {
-                let isValid = engine.urlResolver.validateCustomSearchTemplate(customTemplateDraft)
+                let trimmedDraft = customTemplateDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isValid = engine.urlResolver.validateCustomSearchTemplate(trimmedDraft)
                 VStack(alignment: .leading, spacing: 5) {
                     TextField("https://example.com/search?q={query}", text: $customTemplateDraft)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11.5, design: .monospaced))
                         .onChange(of: customTemplateDraft) { _, newValue in
-                            engine.updateSettings { $0.searchProvider.customTemplate = newValue }
+                            // A58: Persist custom search template ONLY when locally validated.
+                            let candidate = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if engine.urlResolver.validateCustomSearchTemplate(candidate) {
+                                engine.updateSettings { $0.searchProvider.customTemplate = candidate }
+                            }
                         }
                         .accessibilityLabel("Custom HTTPS search template")
 
@@ -574,8 +577,8 @@ public struct BrowserSettingsSheetView: View {
                             )
                         Text(
                             isValid
-                                ? "Valid HTTPS search template"
-                                : "Requires an https:// URL containing {query}"
+                                ? "Valid HTTPS search template (saved)"
+                                : "Requires an https:// URL containing {query} (unsaved until valid)"
                         )
                         .font(.system(size: 10.5))
                         .foregroundStyle(theme.textSecondary)
@@ -598,7 +601,7 @@ public struct BrowserSettingsSheetView: View {
         }
     }
 
-    // MARK: - Privacy & Storage Section (Phase 3)
+    // MARK: - Privacy & Storage Section (A04 / A05 Scoped Data Clearing)
 
     private var privacyAndStorageSection: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -606,14 +609,45 @@ public struct BrowserSettingsSheetView: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(theme.textPrimary.opacity(0.92))
 
-            Text("Local data stays on this Mac. Clearing browser records never deletes user-downloaded files on disk.")
+            Text("Choose which local data categories to clear. Downloaded files on disk are never deleted.")
                 .font(.system(size: 11))
                 .foregroundStyle(theme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            VStack(spacing: 7) {
+                scopeToggleRow(
+                    title: "Browsing History",
+                    isOn: $clearingScope.clearHistory,
+                    accessibilityID: "sequoia.settings.scope.history"
+                )
+                scopeToggleRow(
+                    title: "Cookies & Site Data",
+                    isOn: $clearingScope.clearSiteData,
+                    accessibilityID: "sequoia.settings.scope.siteData"
+                )
+                scopeToggleRow(
+                    title: "Download Records",
+                    isOn: $clearingScope.clearDownloads,
+                    accessibilityID: "sequoia.settings.scope.downloads"
+                )
+                scopeToggleRow(
+                    title: "Bookmarks & Start Page Favorites",
+                    isOn: $clearingScope.clearBookmarksAndFavorites,
+                    accessibilityID: "sequoia.settings.scope.bookmarks"
+                )
+                scopeToggleRow(
+                    title: "Open/Saved Tabs & Shared Pins",
+                    isOn: $clearingScope.clearSavedTabsAndPins,
+                    accessibilityID: "sequoia.settings.scope.tabsAndPins"
+                )
+            }
+            .padding(10)
+            .background(radius.innerShape.fill(theme.cardFill.color))
+            .overlay(radius.innerShape.strokeBorder(theme.cardBorder.color, lineWidth: 1))
+
             HStack(spacing: 8) {
                 Button {
-                    clearCompletionNotice = nil
+                    lastClearResult = nil
                     isConfirmingClearSpace = true
                 } label: {
                     Text("Clear \(engine.activeSpace.name) Data…")
@@ -625,11 +659,12 @@ public struct BrowserSettingsSheetView: View {
                         .overlay(radius.innerShape.strokeBorder(theme.controlBorder.color, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
-                .disabled(isClearingData)
+                .disabled(isClearingData || clearingScope.isEmpty)
+                .opacity((isClearingData || clearingScope.isEmpty) ? 0.45 : 1.0)
                 .accessibilityIdentifier("sequoia.settings.clearSpaceData")
 
                 Button {
-                    clearCompletionNotice = nil
+                    lastClearResult = nil
                     isConfirmingClearAll = true
                 } label: {
                     Text("Clear All Local Data…")
@@ -650,17 +685,60 @@ public struct BrowserSettingsSheetView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .disabled(isClearingData)
+                .disabled(isClearingData || clearingScope.isEmpty)
+                .opacity((isClearingData || clearingScope.isEmpty) ? 0.45 : 1.0)
                 .accessibilityIdentifier("sequoia.settings.clearAllData")
             }
 
-            if let clearCompletionNotice {
-                Text(clearCompletionNotice)
+            if let lastClearResult {
+                Text(lastClearResult.summaryMessage)
                     .font(.system(size: 10.5))
-                    .foregroundStyle(Color(hex: isDark ? "#34D399" : "#059669"))
+                    .foregroundStyle(clearOutcomeColor(for: lastClearResult.outcome))
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("sequoia.settings.clearNotice")
             }
+        }
+    }
+
+    private func scopeToggleRow(
+        title: String,
+        isOn: Binding<Bool>,
+        accessibilityID: String
+    ) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 11.5, weight: .regular))
+                .foregroundStyle(theme.textPrimary.opacity(0.9))
+            Spacer()
+            sequoiaToggleSwitch(
+                isOn: isOn.wrappedValue,
+                label: title,
+                accessibilityID: accessibilityID
+            ) {
+                isOn.wrappedValue.toggle()
+            }
+        }
+    }
+
+    private func clearConfirmationMessage(forAllSpaces: Bool) -> String {
+        let categories = clearingScope.selectedCategoryNames.joined(separator: ", ")
+        let scopeTarget = forAllSpaces
+            ? "across all normal Spaces"
+            : "for the \(engine.activeSpace.name) Space"
+        let tabWarning = clearingScope.closesOpenTabs
+            ? " Open tabs in affected Space(s) will be closed."
+            : ""
+        return "This removes \(categories) \(scopeTarget).\(tabWarning) Your downloaded files on disk will not be deleted."
+    }
+
+    private func clearOutcomeColor(for outcome: DataClearingOutcome) -> Color {
+        switch outcome {
+        case .completeSuccess:
+            return Color(hex: isDark ? "#34D399" : "#059669")
+        case .partialSuccess:
+            return Color(hex: isDark ? "#FB923C" : "#D97706")
+        case .failed:
+            return Color(hex: isDark ? "#F87171" : "#DC2626")
         }
     }
 

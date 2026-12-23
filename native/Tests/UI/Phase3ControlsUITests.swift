@@ -5,11 +5,31 @@ import XCTest
 
 @MainActor
 final class Phase3ControlsUITests: XCTestCase {
+    private var createdEngines: [BrowserEngine] = []
+
+    override func tearDown() async throws {
+        let engines = createdEngines
+        createdEngines.removeAll()
+        for engine in engines {
+            await engine.registry.removeAllTrackedPersistentStores()
+        }
+        try await super.tearDown()
+    }
+
+    private func makeIsolatedTestEngine() -> BrowserEngine {
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaceID = spaces[0].id
+        XCTAssertFalse(BrowserSpace.productionSeedIDs.contains(spaceID))
+        let tabStore = TabStore(spaces: spaces, activeSpaceID: spaceID)
+        let engine = BrowserEngine(runtime: RuntimeEnvironment.detect(), tabStore: tabStore)
+        createdEngines.append(engine)
+        return engine
+    }
 
     // MARK: - FindBarView Honest Match States (nil / Found / No match)
 
     func testFindBarViewRendersHonestMatchStatesInDarkAndLightModes() {
-        let engine = BrowserEngine(runtime: RuntimeEnvironment.detect())
+        let engine = makeIsolatedTestEngine()
         engine.presentFindBar()
 
         let hostSize = CGSize(width: 420, height: 120)
@@ -49,7 +69,7 @@ final class Phase3ControlsUITests: XCTestCase {
     // MARK: - DownloadsPopoverView All States & Private Warning
 
     func testDownloadsPopoverViewRendersAllStatesAndPrivateWarningInDarkAndLightModes() {
-        let engine = BrowserEngine(runtime: RuntimeEnvironment.detect())
+        let engine = makeIsolatedTestEngine()
         let spaceIdentity = BrowsingIdentity.space(engine.activeSpaceID)
 
         // Empty normal Space state
@@ -133,7 +153,7 @@ final class Phase3ControlsUITests: XCTestCase {
     // MARK: - BookmarksPopoverView Empty, Populated & Private Disabled
 
     func testBookmarksPopoverViewRendersEmptyPopulatedAndPrivateDisabled() {
-        let engine = BrowserEngine(runtime: RuntimeEnvironment.detect())
+        let engine = makeIsolatedTestEngine()
 
         // Empty normal Space (Bookmarks + History tabs)
         for isDark in [true, false] {
@@ -204,7 +224,7 @@ final class Phase3ControlsUITests: XCTestCase {
     // MARK: - BrowserShellView Full & Narrow Width with Phase 3 Overlays
 
     func testBrowserShellWithFindBarRecoveryBannerAndOverlaysAtStandardAndNarrowWidths() {
-        let engine = BrowserEngine(runtime: RuntimeEnvironment.detect())
+        let engine = makeIsolatedTestEngine()
         engine.findState = FindInPageState(isPresented: true, query: "Sequoia", matchFound: true)
         engine.databaseRecoveryNotice = DatabaseRecoveryNotice(
             corruptBackupURL: URL(fileURLWithPath: "/tmp/sequoia.corrupt-2026-12-22.sqlite"),
@@ -251,6 +271,146 @@ final class Phase3ControlsUITests: XCTestCase {
         XCTAssertEqual(settingsWindow.contentView?.bounds.width ?? 0, 680, accuracy: 1.0)
         XCTAssertEqual(settingsWindow.contentView?.bounds.height ?? 0, 520, accuracy: 1.0)
         settingsWindow.close()
+    }
+
+    // MARK: - Stage 3–6 Corrective Regression Tests (A22, A17, A05)
+
+    func testAddressBarTrustStatusDecouplesPrivateModeAndNeverShowsVerifiedLockOnErrors() {
+        let spaceIdentity = BrowsingIdentity.space(UUID())
+        let privateIdentity = BrowsingIdentity.privateSession(UUID())
+
+        // 1. Private HTTP MUST still display insecure HTTP warning alongside Private context (A22)
+        let privateHTTP = BrowserTab(
+            identity: privateIdentity,
+            isStartPage: false,
+            title: "Local HTTP",
+            url: URL(string: "http://127.0.0.1:8080/page")
+        )
+        XCTAssertEqual(AddressBarTransportStatus.resolve(for: privateHTTP), .insecureHTTP)
+        XCTAssertEqual(AddressBarTransportStatus.resolve(for: privateHTTP).systemImageName, "exclamationmark.triangle.fill")
+        XCTAssertEqual(
+            AddressBarTransportStatus.accessibilityDescription(for: privateHTTP),
+            "Private session, insecure HTTP connection"
+        )
+
+        // 2. Failed HTTPS / TLS certificate error MUST display lock.slash.fill, NEVER verified lock.fill (A22)
+        let failedHTTPS = BrowserTab(
+            identity: spaceIdentity,
+            isStartPage: false,
+            title: "Bad Cert",
+            url: URL(string: "https://expired.example.test"),
+            lastError: TabErrorState(
+                message: "The certificate for this server is invalid.",
+                failingURL: URL(string: "https://expired.example.test"),
+                isCertificateError: true,
+                errorCode: NSURLErrorServerCertificateUntrusted
+            )
+        )
+        XCTAssertFalse(failedHTTPS.isVerifiedHTTPS)
+        XCTAssertTrue(failedHTTPS.hasFailedHTTPSOrCertificateError)
+        XCTAssertEqual(AddressBarTransportStatus.resolve(for: failedHTTPS), .failedHTTPSOrCertificateError)
+        XCTAssertEqual(AddressBarTransportStatus.resolve(for: failedHTTPS).systemImageName, "lock.slash.fill")
+
+        let privateFailedHTTPS = BrowserTab(
+            identity: privateIdentity,
+            isStartPage: false,
+            title: "Private Bad Cert",
+            url: URL(string: "https://expired.example.test"),
+            lastError: TabErrorState(
+                message: "Untrusted certificate",
+                failingURL: URL(string: "https://expired.example.test"),
+                isCertificateError: true
+            )
+        )
+        XCTAssertEqual(
+            AddressBarTransportStatus.accessibilityDescription(for: privateFailedHTTPS),
+            "Private session, HTTPS or certificate error"
+        )
+
+        // 3. Verified HTTPS (normal & private)
+        let verifiedHTTPS = BrowserTab(
+            identity: privateIdentity,
+            isStartPage: false,
+            title: "Secure",
+            url: URL(string: "https://example.org")
+        )
+        XCTAssertEqual(AddressBarTransportStatus.resolve(for: verifiedHTTPS), .verifiedHTTPS)
+        XCTAssertEqual(AddressBarTransportStatus.resolve(for: verifiedHTTPS).systemImageName, "lock.fill")
+        XCTAssertEqual(
+            AddressBarTransportStatus.accessibilityDescription(for: verifiedHTTPS),
+            "Private session, secure HTTPS connection"
+        )
+
+        // 4. Start Page vs initially blank popup (isStartPage == false, url == nil)
+        let startTab = BrowserTab(identity: spaceIdentity, isStartPage: true, title: "Start Page", url: nil)
+        XCTAssertEqual(AddressBarTransportStatus.resolve(for: startTab), .startPage)
+
+        let blankPopup = BrowserTab(identity: spaceIdentity, isStartPage: false, title: "New Window", url: nil)
+        XCTAssertEqual(AddressBarTransportStatus.resolve(for: blankPopup), .neutral)
+        XCTAssertEqual(AddressBarTransportStatus.resolve(for: blankPopup).systemImageName, "globe")
+    }
+
+    func testCommandPaletteIgnoresStaleAsyncResultsWhenTaskIDChanges() {
+        let staleItem = CommandPaletteItem(
+            id: "stale-history",
+            kind: .history,
+            title: "Stale Old Query Match",
+            subtitle: "https://old.example.test",
+            url: "https://old.example.test",
+            score: 100
+        )
+        let freshSyncItem = CommandPaletteItem(
+            id: "fresh-sync",
+            kind: .navigate,
+            title: "Search new query",
+            subtitle: "DuckDuckGo",
+            url: "new query",
+            score: 50
+        )
+
+        // Mismatched taskID MUST discard stale async results and use synchronous fallback (A17)
+        let mismatched = CommandPaletteView.resolveDisplayedResults(
+            currentTaskID: "new|false|space1|tab1|false|2|0",
+            asyncTaskID: "old|false|space1|tab1|false|2|0",
+            asyncItems: [staleItem],
+            syncFallback: { [freshSyncItem] }
+        )
+        XCTAssertEqual(mismatched.map(\.id), ["fresh-sync"])
+
+        // Matching taskID returns the async FTS5 merged results cleanly
+        let matched = CommandPaletteView.resolveDisplayedResults(
+            currentTaskID: "new|false|space1|tab1|false|2|0",
+            asyncTaskID: "new|false|space1|tab1|false|2|0",
+            asyncItems: [staleItem],
+            syncFallback: { [freshSyncItem] }
+        )
+        XCTAssertEqual(matched.map(\.id), ["stale-history"])
+    }
+
+    func testDataClearingScopeDefaultsProtectBookmarksFavoritesAndTabs() {
+        let defaultScope = DataClearingScope()
+        XCTAssertTrue(defaultScope.clearHistory)
+        XCTAssertTrue(defaultScope.clearSiteData)
+        XCTAssertTrue(defaultScope.clearDownloads)
+        XCTAssertFalse(defaultScope.clearBookmarksAndFavorites)
+        XCTAssertFalse(defaultScope.clearSavedTabsAndPins)
+        XCTAssertFalse(defaultScope.isEmpty)
+        XCTAssertTrue(defaultScope.closesOpenTabs)
+        XCTAssertEqual(
+            defaultScope.selectedCategoryNames,
+            ["browsing history", "cookies and cached site data", "download records"]
+        )
+
+        var historyOnlyScope = DataClearingScope(
+            clearHistory: true,
+            clearSiteData: false,
+            clearDownloads: false,
+            clearBookmarksAndFavorites: false,
+            clearSavedTabsAndPins: false
+        )
+        XCTAssertFalse(historyOnlyScope.closesOpenTabs)
+        historyOnlyScope.clearHistory = false
+        XCTAssertTrue(historyOnlyScope.isEmpty)
     }
 
     // MARK: - Safe Offscreen NSWindow Rendering Helpers (`isReleasedWhenClosed = false`)

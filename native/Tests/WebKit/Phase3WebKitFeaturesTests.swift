@@ -5,24 +5,52 @@ import XCTest
 
 private actor RecordingPhase3Storage: BrowserStorageManaging {
     var storedRecoveryNotice: DatabaseRecoveryNotice?
+    var storedAvailabilityState: StorageAvailabilityState = .ready
     var savedSnapshot: SessionSnapshot?
-    var historyVisits: [(spaceID: UUID, url: String, title: String)] = []
+    var historyVisits: [(spaceID: UUID, url: String, title: String, visitCount: Int)] = []
+    var titleUpdateCallCount = 0
     var bookmarks: [BookmarkRecord] = []
     var startFavoritesBySpace: [UUID: [FavoriteSlot]] = [:]
     var downloads: [DownloadRecord] = []
     var deletedDownloadIDs: [UUID] = []
     var searchHistoryCallCount = 0
     var searchBookmarksCallCount = 0
-    var clearSpaceCalls: [(spaceID: UUID, clearHistory: Bool, clearDownloads: Bool)] = []
+    var clearSpaceCalls: [(spaceID: UUID, scope: DataClearingScope)] = []
+    var clearAllCalls: [DataClearingScope] = []
+    var failNextClearError: Error?
 
     var recoveryNotice: DatabaseRecoveryNotice? { storedRecoveryNotice }
+    var availabilityState: StorageAvailabilityState { storedAvailabilityState }
 
     func setRecoveryNotice(_ notice: DatabaseRecoveryNotice?) {
         storedRecoveryNotice = notice
+        if let notice {
+            storedAvailabilityState = .recovered(notice)
+        }
+    }
+
+    func setAvailabilityState(_ state: StorageAvailabilityState) {
+        storedAvailabilityState = state
+    }
+
+    func setFailNextClearError(_ error: Error?) {
+        failNextClearError = error
     }
 
     func setInitialBookmarks(_ items: [BookmarkRecord]) {
         bookmarks = items
+    }
+
+    func setInitialDownloads(_ items: [DownloadRecord]) {
+        downloads = items
+    }
+
+    func initializeStorageIfNeeded() async -> StorageAvailabilityState {
+        storedAvailabilityState
+    }
+
+    func retryStorageInitialization() async -> StorageAvailabilityState {
+        storedAvailabilityState
     }
 
     func loadSessionSnapshot() async throws -> SessionSnapshot? {
@@ -34,7 +62,19 @@ private actor RecordingPhase3Storage: BrowserStorageManaging {
     }
 
     func recordHistoryVisit(spaceID: UUID, url: String, title: String, visitedAt: Date) async throws {
-        historyVisits.append((spaceID, url, title))
+        if let idx = historyVisits.firstIndex(where: { $0.spaceID == spaceID && $0.url == url }) {
+            historyVisits[idx].title = title
+            historyVisits[idx].visitCount += 1
+        } else {
+            historyVisits.append((spaceID, url, title, 1))
+        }
+    }
+
+    func updateHistoryTitle(spaceID: UUID, url: String, title: String) async throws {
+        titleUpdateCallCount += 1
+        if let idx = historyVisits.firstIndex(where: { $0.spaceID == spaceID && $0.url == url }) {
+            historyVisits[idx].title = title
+        }
     }
 
     func listRecentHistory(spaceID: UUID, limit: Int) async throws -> [HistoryRecord] {
@@ -42,7 +82,13 @@ private actor RecordingPhase3Storage: BrowserStorageManaging {
             .filter { $0.spaceID == spaceID }
             .enumerated()
             .map { idx, item in
-                HistoryRecord(id: Int64(idx + 1), spaceID: item.spaceID, url: item.url, title: item.title)
+                HistoryRecord(
+                    id: Int64(idx + 1),
+                    spaceID: item.spaceID,
+                    url: item.url,
+                    title: item.title,
+                    visitCount: item.visitCount
+                )
             }
     }
 
@@ -63,8 +109,8 @@ private actor RecordingPhase3Storage: BrowserStorageManaging {
         return copy
     }
 
-    func deleteBookmark(id: Int64) async throws {
-        bookmarks.removeAll(where: { $0.id == id })
+    func deleteBookmark(id: Int64, spaceID: UUID) async throws {
+        bookmarks.removeAll(where: { $0.id == id && $0.spaceID == spaceID })
     }
 
     func deleteBookmarkByURL(spaceID: UUID, url: String) async throws {
@@ -115,21 +161,43 @@ private actor RecordingPhase3Storage: BrowserStorageManaging {
         downloads.removeAll(where: { $0.id == id })
     }
 
-    func clearSpaceData(spaceID: UUID, clearHistory: Bool, clearDownloads: Bool) async throws {
-        clearSpaceCalls.append((spaceID, clearHistory, clearDownloads))
-        if clearHistory {
+    func clearSpaceData(spaceID: UUID, scope: DataClearingScope) async throws {
+        clearSpaceCalls.append((spaceID, scope))
+        if let err = failNextClearError {
+            failNextClearError = nil
+            throw err
+        }
+        if scope.clearHistory {
             historyVisits.removeAll(where: { $0.spaceID == spaceID })
         }
-        if clearDownloads {
+        if scope.clearDownloads {
             downloads.removeAll(where: { $0.spaceID == spaceID })
+        }
+        if scope.clearBookmarksAndFavorites {
+            bookmarks.removeAll(where: { $0.spaceID == spaceID })
+            startFavoritesBySpace[spaceID] = nil
         }
     }
 
-    func clearAllNormalData() async throws {
-        historyVisits.removeAll()
-        bookmarks.removeAll()
-        startFavoritesBySpace.removeAll()
-        downloads.removeAll()
+    func clearAllNormalData(scope: DataClearingScope) async throws {
+        clearAllCalls.append(scope)
+        if let err = failNextClearError {
+            failNextClearError = nil
+            throw err
+        }
+        if scope.clearHistory {
+            historyVisits.removeAll()
+        }
+        if scope.clearDownloads {
+            downloads.removeAll()
+        }
+        if scope.clearBookmarksAndFavorites {
+            bookmarks.removeAll()
+            startFavoritesBySpace.removeAll()
+        }
+        if scope.clearSavedTabsAndPins {
+            savedSnapshot = nil
+        }
     }
 }
 
@@ -162,11 +230,31 @@ private struct StubFileUploadChooser: FileUploadChoosing, Sendable {
 
 @MainActor
 final class Phase3WebKitFeaturesTests: XCTestCase {
+    private var registriesToCleanup: [WebViewRegistry] = []
+
+    override func tearDown() async throws {
+        let registries = registriesToCleanup
+        registriesToCleanup.removeAll()
+        for registry in registries {
+            await registry.removeAllTrackedPersistentStores()
+        }
+        try await super.tearDown()
+    }
+
+    private func makeTrackedRegistry(
+        runtime: RuntimeEnvironment = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+    ) -> WebViewRegistry {
+        let registry = WebViewRegistry(runtime: runtime)
+        registriesToCleanup.append(registry)
+        return registry
+    }
+
     func testDownloadFilenameSanitizerStripsUnsafeComponentsAndResolvesCollisions() throws {
+        // A26: Unified sanitizer via PrivacyBoundary (strips traversal, NUL/control, bidi overrides, dots).
         XCTAssertEqual(DownloadFilenameSanitizer.sanitize("../../evil.txt"), "evil.txt")
         XCTAssertEqual(DownloadFilenameSanitizer.sanitize("..\\..\\secret\\payload.zip"), "payload.zip")
         XCTAssertEqual(DownloadFilenameSanitizer.sanitize("hello\0world\n.txt"), "helloworld.txt")
-        XCTAssertEqual(DownloadFilenameSanitizer.sanitize("bad:name*?.pdf"), "badname.pdf")
+        XCTAssertEqual(DownloadFilenameSanitizer.sanitize("safe\u{202E}gpj.exe"), "safegpj.exe")
         XCTAssertEqual(DownloadFilenameSanitizer.sanitize(".env"), "env")
         XCTAssertEqual(DownloadFilenameSanitizer.sanitize("..hidden"), "hidden")
         XCTAssertEqual(DownloadFilenameSanitizer.sanitize("..."), "download")
@@ -198,7 +286,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let storage = RecordingPhase3Storage()
-        let spaceID = BrowserSpace.engineeringID
+        let spaceID = UUID()
         let privateSessionID = UUID()
 
         // 1. Normal download completes, persists metadata, and removing record keeps file on disk.
@@ -417,47 +505,51 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
         await storage.setRecoveryNotice(recoveryNotice)
 
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
-        let sourceRegistry = WebViewRegistry()
+        let disposableSpaces = BrowserSpace.makeDisposableTestSeeds()
+        let engineeringSpaceID = disposableSpaces[0].id
+        let designSpaceID = disposableSpaces[1].id
+
+        let sourceRegistry = makeTrackedRegistry(runtime: runtime)
         let sourceEngine = BrowserEngine(
             runtime: runtime,
-            tabStore: TabStore(),
+            tabStore: TabStore(spaces: disposableSpaces),
             registry: sourceRegistry,
             storage: storage
         )
 
-        // Engineering: pinned URL, Start Page, and another URL.
+        // Engineering: pinned loopback URL, Start Page, and another loopback URL (zero public internet requests).
         let engPinned = sourceEngine.openNewTab(
-            in: .space(BrowserSpace.engineeringID),
-            url: URL(string: "https://docs.swift.org")!,
+            in: .space(engineeringSpaceID),
+            url: URL(string: "http://127.0.0.1:1/swift-docs")!,
             title: "Swift Docs",
             activate: true
         )
         sourceEngine.togglePin(tabID: engPinned.id)
 
         let engSelected = sourceEngine.openNewTab(
-            in: .space(BrowserSpace.engineeringID),
-            url: URL(string: "https://example.org/eng-selected")!,
+            in: .space(engineeringSpaceID),
+            url: URL(string: "http://127.0.0.1:1/eng-selected")!,
             title: "Eng Selected",
             activate: true
         )
 
-        // Design: active Space with two tabs (selected = designActive).
-        sourceEngine.selectSpace(id: BrowserSpace.designID)
+        // Design: active Space with two tabs (selected = designForeground).
+        sourceEngine.selectSpace(id: designSpaceID)
         let designBackground = sourceEngine.openNewTab(
-            in: .space(BrowserSpace.designID),
-            url: URL(string: "https://example.org/design-bg")!,
+            in: .space(designSpaceID),
+            url: URL(string: "http://127.0.0.1:1/design-bg")!,
             title: "Design BG",
             activate: true
         )
         let designForeground = sourceEngine.openNewTab(
-            in: .space(BrowserSpace.designID),
-            url: URL(string: "https://example.org/design-fg")!,
+            in: .space(designSpaceID),
+            url: URL(string: "http://127.0.0.1:1/design-fg")!,
             title: "Design FG",
             activate: true
         )
 
         // Open a private tab with a unique marker — must NEVER enter the snapshot!
-        let privateTab = sourceEngine.openNewPrivateTab(url: URL(string: "https://example.org/PRIVATE-SECRET-MARKER")!)
+        let privateTab = sourceEngine.openNewPrivateTab(url: URL(string: "http://127.0.0.1:1/PRIVATE-SECRET-MARKER")!)
 
         let snapshot = sourceEngine.makeSessionSnapshot()
         XCTAssertFalse(
@@ -465,25 +557,25 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
             "Private tabs must never be serialized into SessionSnapshot"
         )
         XCTAssertFalse(snapshot.selectedTabBySpace.values.contains(privateTab.id))
-        XCTAssertEqual(snapshot.activeSpaceID, BrowserSpace.designID)
+        XCTAssertEqual(snapshot.activeSpaceID, designSpaceID)
 
         await sourceEngine.persistSessionNow()
 
         // Restore into a brand-new engine & registry.
-        let restoredRegistry = WebViewRegistry()
+        let restoredRegistry = makeTrackedRegistry(runtime: runtime)
         let restoredEngine = BrowserEngine(
             runtime: runtime,
-            tabStore: TabStore(),
+            tabStore: TabStore(spaces: disposableSpaces),
             registry: restoredRegistry,
             storage: storage
         )
         await restoredEngine.restoreSession()
 
         XCTAssertEqual(restoredEngine.databaseRecoveryNotice, recoveryNotice)
-        XCTAssertEqual(restoredEngine.activeSpaceID, BrowserSpace.designID)
+        XCTAssertEqual(restoredEngine.activeSpaceID, designSpaceID)
         XCTAssertEqual(restoredEngine.activeTabID, designForeground.id)
         XCTAssertFalse(restoredEngine.activeTab.isPendingLazyLoad)
-        XCTAssertEqual(restoredEngine.tabStore.selectedTabBySpace[BrowserSpace.engineeringID], engSelected.id)
+        XCTAssertEqual(restoredEngine.tabStore.selectedTabBySpace[engineeringSpaceID], engSelected.id)
 
         // Only the foreground active tab should have a live WKWebView; background tabs stay lazy!
         XCTAssertEqual(restoredRegistry.liveWebViewCount, 1)
@@ -503,18 +595,23 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
     func testPrivateSearchBypassesStorageAndClosingLastPrivateTabPurgesPrivateDownloads() async {
         let storage = RecordingPhase3Storage()
+        let disposableSpaces = BrowserSpace.makeDisposableTestSeeds()
+        let engineeringSpaceID = disposableSpaces[0].id
         await storage.setInitialBookmarks([
             BookmarkRecord(
                 id: 1,
-                spaceID: BrowserSpace.engineeringID,
+                spaceID: engineeringSpaceID,
                 title: "Normal Secret Guide",
-                url: "https://example.org/normal-secret"
+                url: "http://127.0.0.1:1/normal-secret"
             ),
         ])
 
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
         let engine = BrowserEngine(
             runtime: runtime,
+            tabStore: TabStore(spaces: disposableSpaces),
+            registry: registry,
             storage: storage,
             destinationChooser: StubDestinationChooser { name, _ in
                 FileManager.default.temporaryDirectory.appendingPathComponent("priv-test-\(UUID().uuidString)-\(name)")
@@ -526,7 +623,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
         let sessionID = UUID()
         let privateTab = engine.openNewPrivateTab(
             sessionID: sessionID,
-            url: URL(string: "https://example.org/private-session")!
+            url: URL(string: "http://127.0.0.1:1/private-session")!
         )
 
         let results = await engine.searchCommandsAsync(query: "Normal Secret", openInNewTab: false)
@@ -540,12 +637,328 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
         _ = engine.downloadManager.registerDownload(
             wkDownload: nil,
             identity: .privateSession(sessionID),
-            sourceOrigin: "example.org",
+            sourceOrigin: "127.0.0.1",
             initialFilename: "private-doc.pdf"
         )
         XCTAssertEqual(engine.downloads.count, 1)
 
         engine.closeTab(id: privateTab.id)
         XCTAssertTrue(engine.downloadManager.downloads(for: .privateSession(sessionID)).isEmpty)
+    }
+
+    func testScopedDataClearingProtectsBookmarksByDefaultAndReportsPartialFailure() async {
+        let storage = RecordingPhase3Storage()
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaceA = spaces[0].id
+        await storage.setInitialBookmarks([
+            BookmarkRecord(id: 1, spaceID: spaceA, title: "Saved Doc", url: "http://127.0.0.1:1/doc"),
+        ])
+
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let engine = BrowserEngine(
+            runtime: runtime,
+            tabStore: TabStore(spaces: spaces),
+            registry: registry,
+            storage: storage
+        )
+        await engine.refreshSpaceMetadata()
+        XCTAssertEqual(engine.bookmarksForActiveSpace.count, 1)
+
+        // A04/A05: Default clearAllBrowsingData() protects bookmarks/favorites when not opted in.
+        let result = await engine.clearAllBrowsingData()
+        XCTAssertEqual(result.outcome, .completeSuccess)
+        XCTAssertEqual(engine.bookmarksForActiveSpace.count, 1)
+
+        // Simulated DB error while site data succeeds -> honest `.partialSuccess`!
+        await storage.setFailNextClearError(StorageRuntimeError.unavailable("SQLite busy"))
+        let partial = await engine.clearCurrentSpaceData(
+            scope: DataClearingScope(
+                clearHistory: true,
+                clearSiteData: true,
+                clearDownloads: false,
+                clearBookmarksAndFavorites: false,
+                clearSavedTabsAndPins: false
+            )
+        )
+        XCTAssertEqual(partial.outcome, .partialSuccess)
+        XCTAssertTrue(partial.failedCategories.contains("browsing history"))
+        XCTAssertTrue(partial.clearedCategories.contains("cookies and cached site data"))
+    }
+
+    func testAuthSecretPersistenceBlocksExternalHandoffAndCustomSearchValidation() {
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let engine = BrowserEngine(runtime: runtime, registry: registry)
+
+        // A06/A45/A63: Auth-callback URL cannot be bookmarked, favorited, shared as pin, persisted in snapshot, or handed off externally.
+        let authURL = "https://example.org/oauth/callback?code=topsecret123"
+        _ = engine.navigate(input: authURL)
+        engine.toggleBookmarkForCurrentTab()
+        XCTAssertEqual(engine.lastRejectionNotice, .authSecretNotPersistable)
+        XCTAssertTrue(engine.bookmarksForActiveSpace.isEmpty)
+
+        engine.updateFavoriteSlot(slotIndex: 0, title: "Auth", url: authURL)
+        XCTAssertEqual(engine.lastRejectionNotice, .authSecretNotPersistable)
+        XCTAssertTrue(engine.activeSpaceFavorites[0].isEmpty)
+
+        XCTAssertFalse(engine.canSharePinAcrossSpaces())
+        XCTAssertFalse(engine.canOpenActivePageExternally)
+        XCTAssertFalse(engine.openActivePageInExternalBrowser(preferSafari: true))
+
+        let snapshot = engine.makeSessionSnapshot()
+        XCTAssertFalse(snapshot.savedTabs.contains(where: { $0.url?.contains("topsecret123") == true }))
+
+        // A58: Invalid custom search template is rejected by `setSearchProvider` without overwriting valid setting.
+        XCTAssertFalse(
+            engine.setSearchProvider(
+                SearchProviderConfig(engine: .custom, customTemplate: "http://insecure.example/?q={query}")
+            )
+        )
+        XCTAssertEqual(engine.lastRejectionNotice, .invalidCustomSearchTemplate)
+        XCTAssertEqual(engine.settings.searchProvider.engine, .duckDuckGo)
+
+        // Valid clean URL allows external handoff (A48) and explicit shared pin confirmation (A12).
+        _ = engine.navigate(input: "http://127.0.0.1:1/clean-page")
+        XCTAssertTrue(engine.canOpenActivePageExternally)
+        XCTAssertTrue(engine.openActivePageInExternalBrowser(preferSafari: true))
+        XCTAssertTrue(engine.canSharePinAcrossSpaces())
+        engine.requestSharePinAcrossSpaces(tabID: engine.activeTabID)
+        XCTAssertEqual(engine.pendingSharePinConfirmationTabID, engine.activeTabID)
+        engine.confirmPendingSharePinAcrossSpaces()
+        XCTAssertNil(engine.pendingSharePinConfirmationTabID)
+        XCTAssertEqual(engine.globalPins.count, 1)
+    }
+
+    func testTransientFindAndRejectionResetOnTabSwitchAndEmptyFavoriteRebuild() async {
+        let storage = RecordingPhase3Storage()
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let engine = BrowserEngine(
+            runtime: runtime,
+            tabStore: TabStore(spaces: spaces),
+            registry: registry,
+            storage: storage
+        )
+
+        // A16: Switching tabs dismisses Find bar and clears transient rejection banner.
+        engine.presentFindBar()
+        engine.performFind(query: "token")
+        _ = engine.navigate(input: "javascript:alert(1)")
+        XCTAssertTrue(engine.findState.isPresented)
+        XCTAssertNotNil(engine.lastRejectionNotice)
+
+        let second = engine.openNewTab(url: URL(string: "http://127.0.0.1:1/two")!)
+        XCTAssertFalse(engine.findState.isPresented)
+        XCTAssertEqual(engine.findState.query, "")
+        XCTAssertNil(engine.lastRejectionNotice)
+
+        // A15/A54–A56: Number-key & cycling triggers `onSessionChanged`.
+        var sessionChangeCount = 0
+        engine.onSessionChanged = { sessionChangeCount += 1 }
+        engine.selectTabAtNumberKey(1)
+        engine.selectNextTab()
+        engine.selectPreviousTab()
+        XCTAssertEqual(sessionChangeCount, 3)
+
+        // A19: Refreshing metadata rebuilds all 6 slots cleanly even when DB returns empty startFavorites.
+        engine.favoritesBySpace[spaces[0].id]?[0] = FavoriteSlot(
+            slotIndex: 0,
+            spaceID: spaces[0].id,
+            title: "Stale Local",
+            url: "http://127.0.0.1:1/stale"
+        )
+        await engine.refreshSpaceMetadata()
+        XCTAssertEqual(engine.activeSpaceFavorites.count, 6)
+        XCTAssertTrue(engine.activeSpaceFavorites.allSatisfy(\.isEmpty))
+        XCTAssertEqual(second.identity, .space(spaces[0].id))
+    }
+
+    func testDownloadScopedActivityInterruptedReconciliationCancelDuringSavePanelAndMissingFileError() async throws {
+        let storage = RecordingPhase3Storage()
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaceA = spaces[0].id
+        let spaceB = spaces[1].id
+        let privateSessionID = UUID()
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+
+        // A25: Persisted stale `.inProgress` download is reconciled to `.failed` on reload.
+        let staleDownload = DownloadRecord(
+            id: UUID(),
+            spaceID: spaceA,
+            isPrivate: false,
+            filename: "halfway.dmg",
+            state: .inProgress
+        )
+        await storage.setInitialDownloads([staleDownload])
+
+        let delayedChooser = StubDestinationChooser { name, _ in
+            FileManager.default.temporaryDirectory.appendingPathComponent("dl-\(UUID().uuidString)-\(name)")
+        }
+        let manager = DownloadManager(storage: storage, destinationChooser: delayedChooser, runtime: runtime)
+        await manager.loadNormalDownloads(for: spaceA)
+        await manager.flushPendingPersistenceWrites()
+
+        let reconciled = manager.downloads(for: .space(spaceA)).first(where: { $0.id == staleDownload.id })
+        XCTAssertEqual(reconciled?.state, .failed)
+        XCTAssertEqual(reconciled?.errorMessage, "Interrupted when browser closed")
+
+        // A23: `hasActiveDownloads(for:)` is strictly scoped per identity.
+        let activeSpaceAID = manager.registerDownload(
+            wkDownload: nil,
+            identity: .space(spaceA),
+            sourceOrigin: "127.0.0.1",
+            initialFilename: "active-a.bin"
+        )
+        XCTAssertTrue(manager.hasActiveDownloads(for: .space(spaceA)))
+        XCTAssertFalse(manager.hasActiveDownloads(for: .space(spaceB)))
+        XCTAssertFalse(manager.hasActiveDownloads(for: .privateSession(privateSessionID)))
+
+        // A24: Clearing normal download records cancels active downloads and prevents late destination resolution.
+        manager.clearNormalDownloadRecords(for: spaceA)
+        XCTAssertFalse(manager.hasActiveDownloads(for: .space(spaceA)))
+        let lateURL = await manager.resolveDestination(
+            for: activeSpaceAID,
+            suggestedFilename: "active-a.bin",
+            expectedTotalBytes: 100
+        )
+        XCTAssertNil(lateURL)
+
+        // A27: Missing completed file surfaces explicit `DownloadActionError` instead of silent no-op.
+        let missingID = manager.registerDownload(
+            wkDownload: nil,
+            identity: .space(spaceA),
+            sourceOrigin: "127.0.0.1",
+            initialFilename: "vanished.pdf"
+        )
+        let missingDest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("never-written-\(UUID().uuidString).pdf")
+        let missingManager = DownloadManager(
+            storage: storage,
+            destinationChooser: StubDestinationChooser { _, _ in missingDest },
+            runtime: runtime
+        )
+        let trackedMissingID = missingManager.registerDownload(
+            wkDownload: nil,
+            identity: .space(spaceA),
+            sourceOrigin: "127.0.0.1",
+            initialFilename: "vanished.pdf"
+        )
+        _ = await missingManager.resolveDestination(
+            for: trackedMissingID,
+            suggestedFilename: "vanished.pdf",
+            expectedTotalBytes: 50
+        )
+        missingManager.completeDownload(id: trackedMissingID)
+
+        let openResult = missingManager.openDownloadedFileExplicitly(id: trackedMissingID)
+        if case .failure(let actionError) = openResult {
+            XCTAssertEqual(actionError.downloadID, trackedMissingID)
+            XCTAssertEqual(missingManager.lastActionError, actionError)
+        } else {
+            XCTFail("Expected explicit DownloadActionError for missing downloaded file")
+        }
+        missingManager.dismissActionError()
+        XCTAssertNil(missingManager.lastActionError)
+        XCTAssertNotEqual(missingID, trackedMissingID)
+    }
+
+    func testLocalOnlyPinSurvivesSessionRestoreAndBootstrapGatesEarlyWrites() async {
+        let storage = RecordingPhase3Storage()
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+
+        let sourceRegistry = makeTrackedRegistry(runtime: runtime)
+        let sourceEngine = BrowserEngine(
+            runtime: runtime,
+            tabStore: TabStore(spaces: spaces),
+            registry: sourceRegistry,
+            storage: storage
+        )
+        let localPinTab = sourceEngine.openNewTab(
+            in: .space(spaces[0].id),
+            url: URL(string: "http://127.0.0.1:1/local-pin")!,
+            title: "Local Pin"
+        )
+        sourceEngine.togglePin(tabID: localPinTab.id)
+        XCTAssertTrue(sourceEngine.globalPins.isEmpty, "Local pin must not create GlobalPin")
+        await sourceEngine.persistSessionNow()
+
+        // A03/A14: Starting with `.initializing` and calling `bootstrapStorageAndRestoreSession()` restores local pin cleanly!
+        let restoredRegistry = makeTrackedRegistry(runtime: runtime)
+        let restoredEngine = BrowserEngine(
+            runtime: runtime,
+            tabStore: TabStore(spaces: spaces),
+            registry: restoredRegistry,
+            storage: storage,
+            initialStorageState: .initializing
+        )
+        XCTAssertEqual(restoredEngine.storageAvailabilityState, .initializing)
+        await restoredEngine.bootstrapStorageAndRestoreSession()
+        XCTAssertEqual(restoredEngine.storageAvailabilityState, .ready)
+
+        let restoredPin = restoredEngine.tabStore.tab(withID: localPinTab.id)
+        XCTAssertEqual(restoredPin?.isPinned, true, "Local-only pin must survive session restore (A14)")
+        XCTAssertNil(restoredPin?.pinID)
+    }
+
+    func testBlankOAuthPopupsWithEmptyURLAndAboutBlankStayLiveOutsideStartPage() {
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let engine = BrowserEngine(runtime: runtime, registry: registry)
+
+        let opener = engine.openNewTab(url: URL(string: "http://127.0.0.1:1/oauth-opener")!, title: "Opener")
+        let openerConfig = registry.makeWebViewConfiguration(for: opener.identity)
+
+        // Scenario A: WebKit emits a non-nil empty NSURL (`NSURL(string: "")`) for `window.open("", ...)`.
+        let emptyNSURL = NSURL(string: "")! as URL
+        XCTAssertEqual(engine.navigationPolicy(for: emptyNSURL, isMainFrame: true), .allow)
+        let emptyPopupWebView = engine.createPopupWebView(
+            openerTabID: opener.id,
+            configuration: openerConfig,
+            requestedURL: emptyNSURL
+        )
+        XCTAssertNotNil(emptyPopupWebView, "Empty-URL blank popup (`window.open(\"\", ...)`) must be allowed")
+        XCTAssertNil(engine.lastRejectionNotice)
+        XCTAssertFalse(engine.activeTab.isStartPage, "Blank popup must remain a live WebKit tab, not Start Page")
+        XCTAssertNil(engine.activeTab.url)
+        XCTAssertEqual(engine.activeTab.openerTabID, opener.id)
+        XCTAssertTrue(engine.activeWebView === emptyPopupWebView)
+
+        // Closing the blank popup returns selection to its opener tab.
+        let emptyPopupTabID = engine.activeTabID
+        engine.closeTab(id: emptyPopupTabID)
+        XCTAssertEqual(engine.activeTabID, opener.id)
+
+        // Scenario B: `about:blank` popup is also permitted as a live non-Start-Page tab.
+        let aboutBlankPopup = engine.createPopupWebView(
+            openerTabID: opener.id,
+            configuration: openerConfig,
+            requestedURL: URL(string: "about:blank")!
+        )
+        XCTAssertNotNil(aboutBlankPopup)
+        XCTAssertFalse(engine.activeTab.isStartPage)
+        XCTAssertTrue(engine.activeWebView === aboutBlankPopup)
+        engine.closeTab(id: engine.activeTabID)
+
+        // Scenario C: Disallowed schemes (`javascript:`) and embedded credentials are STILL strictly rejected.
+        let freshOpener = engine.openNewTab(url: URL(string: "http://127.0.0.1:1/opener-2")!, title: "Opener 2")
+        XCTAssertNil(
+            engine.createPopupWebView(
+                openerTabID: freshOpener.id,
+                configuration: openerConfig,
+                requestedURL: URL(string: "javascript:alert(1)")!
+            )
+        )
+        XCTAssertEqual(engine.lastRejectionNotice, .disallowedScheme("javascript"))
+        XCTAssertNil(
+            engine.createPopupWebView(
+                openerTabID: freshOpener.id,
+                configuration: openerConfig,
+                requestedURL: URL(string: "https://user:pass@example.org")!
+            )
+        )
+        XCTAssertEqual(engine.lastRejectionNotice, .credentialsNotAllowed)
     }
 }

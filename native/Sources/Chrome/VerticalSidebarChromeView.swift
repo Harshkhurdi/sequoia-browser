@@ -103,7 +103,13 @@ public struct VerticalSidebarChromeView: View {
 
             HStack(spacing: 3) {
                 if activeTab.isPrivate {
-                    PrivateModePillView(isDark: isDark)
+                    PrivateModePillView(
+                        isDark: isDark,
+                        onClosePrivateSession: { engine.closeActivePrivateSession() }
+                    )
+                    .padding(.trailing, 2)
+                } else {
+                    PrivateSessionReturnButton(engine: engine, isDark: isDark)
                         .padding(.trailing, 2)
                 }
 
@@ -310,6 +316,10 @@ public struct VerticalSidebarChromeView: View {
                         .accessibilityLabel("New Tab")
                         .accessibilityIdentifier("sequoia.sidebar.newTab")
 
+                        if !activeTab.isPrivate {
+                            PrivateSessionReturnButton(engine: engine, isDark: isDark)
+                        }
+
                         if let onOpenDownloads {
                             DownloadsTriggerButton(
                                 engine: engine,
@@ -373,6 +383,13 @@ public struct VerticalSidebarChromeView: View {
                         .fixedSize(horizontal: true, vertical: false)
                 }
                 .layoutPriority(1)
+                .contextMenu {
+                    if activeTab.isPrivate || engine.hasActivePrivateSession {
+                        Button("Close Private Session", role: .destructive) {
+                            engine.closeActivePrivateSession()
+                        }
+                    }
+                }
 
                 Spacer(minLength: 4)
 
@@ -457,9 +474,21 @@ public struct VerticalSidebarChromeView: View {
                 .contentShape(radius.innerShape)
             }
             .buttonStyle(.plain)
-            .help("\(tab.title) (Pinned)")
-            .accessibilityLabel("Pinned tab: \(tab.title)")
+            .help(
+                tab.isSharedPin
+                    ? "\(tab.title) (Shared Pin across Spaces)"
+                    : "\(tab.title) (Pinned in \(engine.activeSpace.name))"
+            )
+            .accessibilityLabel(tab.isSharedPin ? "Shared pinned tab: \(tab.title)" : "Pinned tab: \(tab.title)")
             .accessibilityAddTraits(isActive ? [.isSelected] : [])
+
+            if tab.isSharedPin && !isHovered {
+                Circle()
+                    .fill(accentColor.opacity(0.75))
+                    .frame(width: 4, height: 4)
+                    .padding(5)
+                    .allowsHitTesting(false)
+            }
 
             if isHovered {
                 Button {
@@ -539,7 +568,8 @@ public struct VerticalSidebarChromeView: View {
                     isMuted: tab.isMuted,
                     tabTitle: tab.title,
                     accentColor: accentColor,
-                    isDark: isDark
+                    isDark: isDark,
+                    isControlAvailable: engine.isTabAudioControlAvailable
                 ) {
                     engine.toggleMute(tabID: tab.id)
                 }
@@ -608,15 +638,31 @@ public struct VerticalSidebarChromeView: View {
             Button(tab.isPinned ? "Unpin Tab" : "Pin Tab") {
                 engine.togglePin(tabID: tab.id)
             }
+            if tab.isSharedPin, let pinID = tab.pinID {
+                Button("Unshare Pin Across Spaces") {
+                    engine.unshareGlobalPin(pinID: pinID)
+                }
+            } else if engine.canSharePinAcrossSpaces(tabID: tab.id) {
+                Button("Share Pin Across Spaces…") {
+                    engine.requestSharePinAcrossSpaces(tabID: tab.id)
+                }
+            }
         }
         Button("Duplicate Tab") {
             engine.duplicateTab(id: tab.id)
         }
-        if tab.isPlayingAudio {
+        if tab.isPlayingAudio && engine.isTabAudioControlAvailable {
             Button(tab.isMuted ? "Unmute Tab" : "Mute Tab") {
                 engine.toggleMute(tabID: tab.id)
             }
         }
+        Button("Open in Safari") {
+            if engine.activeTabID != tab.id {
+                engine.selectTab(id: tab.id)
+            }
+            _ = engine.openActivePageInExternalBrowser(preferSafari: true)
+        }
+        .disabled(!PrivacyBoundary.isSafeForExternalBrowserHandoff(url: tab.url))
         Divider()
         Button("Close Tab") {
             engine.closeTab(id: tab.id)

@@ -108,7 +108,7 @@ public struct CompactTopChromeView: View {
             )
             .frame(width: addressBarWidth)
 
-            // Unified Horizontal Tabs Strip
+            // Unified Horizontal Tabs Strip with clean trailing fade mask (A35)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
                     ForEach(engine.activeVisibleTabs) { tab in
@@ -116,13 +116,30 @@ public struct CompactTopChromeView: View {
                     }
                 }
                 .padding(.vertical, 2)
+                .padding(.trailing, 10)
             }
+            .mask(
+                HStack(spacing: 0) {
+                    Rectangle().fill(Color.black)
+                    LinearGradient(
+                        colors: [Color.black, Color.black.opacity(0.0)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: 14)
+                }
+            )
             .frame(maxWidth: .infinity, alignment: .leading)
 
             // Right utility actions: Private indicator + Downloads (if any) + Space dots + New Tab + Private + Settings
             HStack(spacing: 4) {
                 if activeTab.isPrivate {
-                    PrivateModePillView(isDark: isDark)
+                    PrivateModePillView(
+                        isDark: isDark,
+                        onClosePrivateSession: { engine.closeActivePrivateSession() }
+                    )
+                } else {
+                    PrivateSessionReturnButton(engine: engine, isDark: isDark)
                 }
 
                 if let onOpenDownloads {
@@ -229,8 +246,16 @@ public struct CompactTopChromeView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(tab.isPinned ? "\(tab.title) (Pinned)" : tab.title)
-            .accessibilityLabel(tab.isPinned ? "Pinned tab: \(tab.title)" : tab.title)
+            .help(
+                tab.isSharedPin
+                    ? "\(tab.title) (Shared Pin across Spaces)"
+                    : (tab.isPinned ? "\(tab.title) (Pinned in \(engine.activeSpace.name))" : tab.title)
+            )
+            .accessibilityLabel(
+                tab.isSharedPin
+                    ? "Shared pinned tab: \(tab.title)"
+                    : (tab.isPinned ? "Pinned tab: \(tab.title)" : tab.title)
+            )
             .accessibilityAddTraits(isActive ? [.isSelected] : [])
 
             if !tab.isPinned && tab.isPlayingAudio {
@@ -238,7 +263,8 @@ public struct CompactTopChromeView: View {
                     isMuted: tab.isMuted,
                     tabTitle: tab.title,
                     accentColor: accentColor,
-                    isDark: isDark
+                    isDark: isDark,
+                    isControlAvailable: engine.isTabAudioControlAvailable
                 ) {
                     engine.toggleMute(tabID: tab.id)
                 }
@@ -275,6 +301,15 @@ public struct CompactTopChromeView: View {
                 lineWidth: 1
             )
         )
+        .overlay(alignment: .topTrailing) {
+            if tab.isSharedPin {
+                Circle()
+                    .fill(accentColor.opacity(0.75))
+                    .frame(width: 4, height: 4)
+                    .padding(3)
+                    .allowsHitTesting(false)
+            }
+        }
         .onHover { hovering in
             hoveredTabID = hovering ? tab.id : nil
         }
@@ -291,15 +326,31 @@ public struct CompactTopChromeView: View {
                 Button(tab.isPinned ? "Unpin Tab" : "Pin Tab") {
                     engine.togglePin(tabID: tab.id)
                 }
+                if tab.isSharedPin, let pinID = tab.pinID {
+                    Button("Unshare Pin Across Spaces") {
+                        engine.unshareGlobalPin(pinID: pinID)
+                    }
+                } else if engine.canSharePinAcrossSpaces(tabID: tab.id) {
+                    Button("Share Pin Across Spaces…") {
+                        engine.requestSharePinAcrossSpaces(tabID: tab.id)
+                    }
+                }
             }
             Button("Duplicate Tab") {
                 engine.duplicateTab(id: tab.id)
             }
-            if tab.isPlayingAudio {
+            if tab.isPlayingAudio && engine.isTabAudioControlAvailable {
                 Button(tab.isMuted ? "Unmute Tab" : "Mute Tab") {
                     engine.toggleMute(tabID: tab.id)
                 }
             }
+            Button("Open in Safari") {
+                if engine.activeTabID != tab.id {
+                    engine.selectTab(id: tab.id)
+                }
+                _ = engine.openActivePageInExternalBrowser(preferSafari: true)
+            }
+            .disabled(!PrivacyBoundary.isSafeForExternalBrowserHandoff(url: tab.url))
             Divider()
             Button("Close Tab") {
                 engine.closeTab(id: tab.id)

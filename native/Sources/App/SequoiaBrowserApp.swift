@@ -14,7 +14,7 @@ private final class SequoiaAppLifecycleDelegate: NSObject, NSApplicationDelegate
         }
         isFlushingTermination = true
         Task { @MainActor in
-            await engine.persistSessionNow()
+            await engine.flushPendingPersistenceWrites()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -51,13 +51,10 @@ struct SequoiaBrowserApp: App {
             self.preferencesStore = prefs
             let savedSettings = prefs.loadSettings()
 
-            let storage: BrowserStorageManaging
-            do {
-                let dbURL = BrowserDatabase.defaultDatabaseURL(for: detected)
-                storage = try BrowserDatabase.openOrRecover(at: dbURL)
-            } catch {
-                storage = NoOpBrowserStorage()
-            }
+            // A03 & A30: Never block @MainActor with synchronous SQLite I/O at launch,
+            // and never silently substitute NoOpBrowserStorage in production.
+            let dbURL = BrowserDatabase.defaultDatabaseURL(for: detected)
+            let storage = ManagedBrowserStorage(databaseURL: dbURL)
 
             let createdEngine = BrowserEngine(
                 runtime: detected,
@@ -88,7 +85,9 @@ struct SequoiaBrowserApp: App {
                 appDelegate.isRunningTests = runtime.isRunningTests
                 appDelegate.engine = engine
                 guard !runtime.isRunningTests else { return }
-                await engine.restoreSession()
+                // A21 & A30: Idempotent one-shot async startup bootstrap & restore
+                // (reopening a closed window never overwrites active live tabs).
+                await engine.bootstrapStorageAndRestoreSession()
             }
         }
         .windowStyle(.hiddenTitleBar)
@@ -202,6 +201,18 @@ private struct SequoiaBrowserCommands: Commands {
                 engine.closeTab()
             }
             .keyboardShortcut("w", modifiers: .command)
+
+            Divider()
+
+            Button("Open Page in Safari") {
+                engine.openActivePageInExternalBrowser(preferSafari: true)
+            }
+            .disabled(!engine.canOpenActivePageExternally)
+
+            Button("Open Page in Default Browser") {
+                engine.openActivePageInExternalBrowser(preferSafari: false)
+            }
+            .disabled(!engine.canOpenActivePageExternally)
         }
 
         CommandGroup(after: .textEditing) {
@@ -277,7 +288,7 @@ private struct SequoiaBrowserCommands: Commands {
                 engine.toggleBookmarkForCurrentTab()
             }
             .keyboardShortcut("d", modifiers: .command)
-            .disabled(engine.activeTab.isStartPage || engine.activeTab.isPrivate)
+            .disabled(engine.activeTab.isStartPage || engine.activeTab.isPrivate || engine.activeTab.url == nil)
 
             Button("Show Bookmarks & History") {
                 onToggleBookmarks()
@@ -321,6 +332,31 @@ private struct SequoiaBrowserCommands: Commands {
                 engine.togglePin()
             }
             .disabled(engine.activeTab.isPrivate)
+
+            if let pinID = engine.activeTab.pinID {
+                Button("Unshare Pin Across Spaces") {
+                    engine.unshareGlobalPin(pinID: pinID)
+                }
+            } else {
+                Button("Share Pin Across Spaces…") {
+                    engine.requestSharePinAcrossSpaces(tabID: engine.activeTabID)
+                }
+                .disabled(!engine.canSharePinAcrossSpaces())
+            }
+
+            if engine.hasActivePrivateSession {
+                Divider()
+
+                if !engine.activeTab.isPrivate {
+                    Button("Return to Private Session (\(engine.privateTabCount))") {
+                        engine.switchToActivePrivateSession()
+                    }
+                }
+
+                Button("Close Private Session") {
+                    engine.closeActivePrivateSession()
+                }
+            }
 
             Divider()
 

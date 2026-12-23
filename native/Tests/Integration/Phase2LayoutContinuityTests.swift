@@ -48,7 +48,10 @@ final class Phase2LayoutContinuityTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        if let engine = activeEngine {
+        let engineToTeardown = activeEngine
+        activeEngine = nil
+
+        if let engine = engineToTeardown {
             let openIDs = engine.tabs.map(\.id)
             for tabID in openIDs {
                 engine.registry.removeWebView(for: tabID)
@@ -57,7 +60,6 @@ final class Phase2LayoutContinuityTests: XCTestCase {
                 await engine.clearWebsiteData(for: .space(spaceID))
             }
         }
-        activeEngine = nil
 
         testWindow?.contentView = nil
         testWindow?.close()
@@ -66,6 +68,9 @@ final class Phase2LayoutContinuityTests: XCTestCase {
         hostState = nil
 
         await drainMainRunLoop(milliseconds: 50)
+        if let engine = engineToTeardown {
+            await engine.registry.removeAllTrackedPersistentStores()
+        }
         for spaceID in disposableSpaceIDs {
             try? await WKWebsiteDataStore.remove(forIdentifier: spaceID)
         }
@@ -416,6 +421,10 @@ final class Phase2LayoutContinuityTests: XCTestCase {
             )
         }
         let tabStore = TabStore(spaces: spaces, activeSpaceID: spaces[0].id)
+        XCTAssertTrue(
+            BrowserSpace.productionSeedIDs.isDisjoint(with: Set(spaces.map(\.id))),
+            "Phase 2 integration tests must only use disposable Space UUIDs"
+        )
         let engine = BrowserEngine(
             runtime: RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected),
             tabStore: tabStore,

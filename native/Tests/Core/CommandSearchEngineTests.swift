@@ -307,7 +307,7 @@ final class CommandSearchEngineTests: XCTestCase {
     @MainActor
     func testBrowserEnginePhase2FavoritesCommandSearchAndSettingsHelpers() {
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
-        let browser = BrowserEngine(runtime: runtime, tabStore: TabStore(), registry: WebViewRegistry())
+        let browser = BrowserEngine(runtime: runtime)
 
         // Starts with 6 clean empty slots (no demo URLs).
         XCTAssertEqual(browser.activeSpaceFavorites.count, 6)

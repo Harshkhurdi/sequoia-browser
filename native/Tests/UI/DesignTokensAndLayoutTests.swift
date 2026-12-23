@@ -6,6 +6,16 @@ import XCTest
 
 @MainActor
 final class DesignTokensAndLayoutTests: XCTestCase {
+    private var createdEngines: [BrowserEngine] = []
+
+    override func tearDown() async throws {
+        let engines = createdEngines
+        createdEngines.removeAll()
+        for engine in engines {
+            await engine.registry.removeAllTrackedPersistentStores()
+        }
+        try await super.tearDown()
+    }
 
     // MARK: - Ported src/lib/designSpec.test.ts Cases
 
@@ -207,15 +217,18 @@ final class DesignTokensAndLayoutTests: XCTestCase {
 
     func testBrowserShellPreservesWebViewIdentityAcrossAllLayoutSwitches() {
         let engine = makeSyntheticEngine()
-        // Open a non-StartPage tab with `isPendingLazyLoad: true` so zero outbound internet
-        // traffic starts, then register a real offline WKWebView with local in-memory HTML.
-        let targetURL = URL(string: "https://example.org/layout-test")!
+        // Open a non-StartPage tab with a strictly local loopback URL and `isPendingLazyLoad: true`
+        // so zero outbound internet traffic starts, then register a real offline WKWebView with local HTML.
+        let targetURL = URL(string: "http://127.0.0.1:1/layout-test")!
         let liveTab = engine.openNewTab(
             url: targetURL,
             title: "Layout Continuity",
             activate: true,
             isPendingLazyLoad: true
         )
+        if let spaceID = liveTab.identity.spaceID {
+            XCTAssertFalse(BrowserSpace.productionSeedIDs.contains(spaceID))
+        }
         let initialWebView = engine.registry.webView(for: liveTab, inheritedConfiguration: nil)
         initialWebView.loadHTMLString("<html><body><h1>Layout Continuity</h1></body></html>", baseURL: nil)
 
@@ -311,7 +324,112 @@ final class DesignTokensAndLayoutTests: XCTestCase {
         XCTAssertEqual(host.window.contentView?.bounds.height ?? 0, 520, accuracy: 1.0)
     }
 
-    // MARK: - Deterministic 2x Screenshot Capture (Opt-In via SEQUOIA_CAPTURE_SCREENSHOTS)
+    // MARK: - Weak-Reference Teardown & Retain-Cycle Regression Tests (A29)
+
+    func testAddressTextFieldAndCoordinatorDeallocateWithoutRetainCycle() {
+        weak var weakField: AddressNSTextField?
+        weak var weakCoordinator: SequoiaAddressTextField.Coordinator?
+
+        autoreleasepool {
+            let tabID = UUID()
+            var isFocused = false
+            let representable = SequoiaAddressTextField(
+                activeTabID: tabID,
+                displayDomain: "example.org",
+                fullURLString: "https://example.org/path",
+                placeholder: "Search or enter URL",
+                isDark: true,
+                focusRequestID: UUID(),
+                isFocused: Binding(get: { isFocused }, set: { isFocused = $0 }),
+                onSubmit: { _ in }
+            )
+            let coordinator = representable.makeCoordinator()
+            let field = AddressNSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+            field.delegate = coordinator
+            field.onBecameFirstResponder = { [weak coordinator, weak field] in
+                guard let field else { return }
+                coordinator?.handleFocusGained(field: field)
+            }
+            weakField = field
+            weakCoordinator = coordinator
+
+            // Exercise the closure path and explicit dismantle cleanup
+            field.onBecameFirstResponder?()
+            SequoiaAddressTextField.dismantleNSView(field, coordinator: coordinator)
+        }
+
+        pumpRunLoop(seconds: 0.05)
+        XCTAssertNil(weakField, "AddressNSTextField leaked via retain cycle")
+        XCTAssertNil(weakCoordinator, "SequoiaAddressTextField.Coordinator leaked via retain cycle")
+    }
+
+    func testWebViewContainerWindowConfiguratorAndRepeatedLayoutSwitchesDeallocateCleanly() {
+        weak var weakContainer: WebViewContainerView?
+        weak var weakConfigurator: WindowConfiguratorAnchorView?
+        weak var weakAddressField: AddressNSTextField?
+
+        autoreleasepool {
+            let engine = makeSyntheticEngine()
+            let host = makeOffscreenShellWindow(
+                engine: engine,
+                size: CGSize(width: 1180, height: 760),
+                commandPaletteOpen: false,
+                settingsOpen: false
+            )
+
+            weakContainer = findWebViewContainer(in: host.window.contentView)
+            weakConfigurator = findSubview(ofType: WindowConfiguratorAnchorView.self, in: host.window.contentView)
+            weakAddressField = findSubview(ofType: AddressNSTextField.self, in: host.window.contentView)
+            XCTAssertNotNil(weakContainer)
+            XCTAssertNotNil(weakConfigurator)
+            XCTAssertNotNil(weakAddressField)
+
+            // Repeated layout switching cycles: Side -> Compact -> Classic -> Side
+            for _ in 0..<2 {
+                for arch in [TabArchitecture.compactTop, .classicTop, .verticalSidebar] {
+                    engine.updateSettings { settings in
+                        settings.tabArchitecture = arch
+                        settings.sidebarCollapsed = false
+                    }
+                    pumpRunLoop(seconds: 0.04)
+                }
+            }
+
+            host.window.makeFirstResponder(nil)
+            host.window.contentView = nil
+            host.window.orderOut(nil)
+            host.window.close()
+        }
+
+        pumpRunLoop(seconds: 0.1)
+        XCTAssertNil(weakContainer, "WebViewContainerView retained after window teardown")
+        XCTAssertNil(weakConfigurator, "WindowConfiguratorAnchorView retained after window teardown")
+        XCTAssertNil(weakAddressField, "AddressNSTextField retained after repeated layout switching and window teardown")
+    }
+
+    // MARK: - Deterministic 2x Screenshot Capture & Manifest (A34, Opt-In via SEQUOIA_CAPTURE_SCREENSHOTS)
+
+    private struct VisualCaptureManifestEntry: Codable {
+        let filename: String
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let windowWidthPt: Int
+        let windowHeightPt: Int
+        let scaleFactor: Double
+        let theme: String
+        let palette: String
+        let architecture: String
+        let overlay: String
+        let clockFixture: String
+    }
+
+    private struct VisualCaptureManifest: Codable {
+        let captureCount: Int
+        let scaleFactor: Double
+        let clockFixture: String
+        let fixtureMode: String
+        let captures: [VisualCaptureManifestEntry]
+    }
 
     func testCaptureDeterministicVisualReferenceScreenshotsIfRequested() throws {
         guard let outputDirPath = ProcessInfo.processInfo.environment["SEQUOIA_CAPTURE_SCREENSHOTS"],
@@ -324,59 +442,115 @@ final class DesignTokensAndLayoutTests: XCTestCase {
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
         let windowSize = CGSize(width: 1180, height: 760)
+        var manifestEntries: [VisualCaptureManifestEntry] = []
+
+        func recordAndVerify(
+            filename: String,
+            expectedSizePt: CGSize,
+            theme: String,
+            palette: String,
+            architecture: String,
+            overlay: String
+        ) throws {
+            let fileURL = outputDir.appendingPathComponent(filename)
+            let dims = try verifyRetinaPNGArtifact(
+                at: fileURL,
+                expectedPixelWidth: Int(expectedSizePt.width) * 2,
+                expectedPixelHeight: Int(expectedSizePt.height) * 2
+            )
+            manifestEntries.append(
+                VisualCaptureManifestEntry(
+                    filename: filename,
+                    pixelWidth: dims.width,
+                    pixelHeight: dims.height,
+                    windowWidthPt: Int(expectedSizePt.width),
+                    windowHeightPt: Int(expectedSizePt.height),
+                    scaleFactor: 2.0,
+                    theme: theme,
+                    palette: palette,
+                    architecture: architecture,
+                    overlay: overlay,
+                    clockFixture: "17:22"
+                )
+            )
+        }
 
         // 1. Dark Vertical Sidebar
         do {
             let engine = makeSyntheticEngine(theme: .dark, architecture: .verticalSidebar)
             try captureShell(engine: engine, size: windowSize, commandOpen: false, settingsOpen: false, to: outputDir.appendingPathComponent("dark-vertical-sidebar.png"))
+            try recordAndVerify(filename: "dark-vertical-sidebar.png", expectedSizePt: windowSize, theme: "dark", palette: "monochrome", architecture: "vertical-sidebar", overlay: "none")
         }
 
         // 2. Dark Compact Top
         do {
             let engine = makeSyntheticEngine(theme: .dark, architecture: .compactTop)
             try captureShell(engine: engine, size: windowSize, commandOpen: false, settingsOpen: false, to: outputDir.appendingPathComponent("dark-compact-top.png"))
+            try recordAndVerify(filename: "dark-compact-top.png", expectedSizePt: windowSize, theme: "dark", palette: "monochrome", architecture: "compact-top", overlay: "none")
         }
 
         // 3. Dark Classic Top
         do {
             let engine = makeSyntheticEngine(theme: .dark, architecture: .classicTop)
             try captureShell(engine: engine, size: windowSize, commandOpen: false, settingsOpen: false, to: outputDir.appendingPathComponent("dark-classic-top.png"))
+            try recordAndVerify(filename: "dark-classic-top.png", expectedSizePt: windowSize, theme: "dark", palette: "monochrome", architecture: "classic-top", overlay: "none")
         }
 
         // 4. Light Vertical Sidebar
         do {
             let engine = makeSyntheticEngine(theme: .light, architecture: .verticalSidebar)
             try captureShell(engine: engine, size: windowSize, commandOpen: false, settingsOpen: false, to: outputDir.appendingPathComponent("light-vertical-sidebar.png"))
+            try recordAndVerify(filename: "light-vertical-sidebar.png", expectedSizePt: windowSize, theme: "light", palette: "monochrome", architecture: "vertical-sidebar", overlay: "none")
         }
 
         // 5. Light Compact Top
         do {
             let engine = makeSyntheticEngine(theme: .light, architecture: .compactTop)
             try captureShell(engine: engine, size: windowSize, commandOpen: false, settingsOpen: false, to: outputDir.appendingPathComponent("light-compact-top.png"))
+            try recordAndVerify(filename: "light-compact-top.png", expectedSizePt: windowSize, theme: "light", palette: "monochrome", architecture: "compact-top", overlay: "none")
         }
 
         // 6. Light Classic Top
         do {
             let engine = makeSyntheticEngine(theme: .light, architecture: .classicTop)
             try captureShell(engine: engine, size: windowSize, commandOpen: false, settingsOpen: false, to: outputDir.appendingPathComponent("light-classic-top.png"))
+            try recordAndVerify(filename: "light-classic-top.png", expectedSizePt: windowSize, theme: "light", palette: "monochrome", architecture: "classic-top", overlay: "none")
         }
 
         // 7. Dark Settings Sheet ("Move Tabs to Top")
         do {
             let engine = makeSyntheticEngine(theme: .dark, architecture: .verticalSidebar)
             try captureShell(engine: engine, size: windowSize, commandOpen: false, settingsOpen: true, to: outputDir.appendingPathComponent("dark-settings-move-tabs.png"))
+            try recordAndVerify(filename: "dark-settings-move-tabs.png", expectedSizePt: windowSize, theme: "dark", palette: "monochrome", architecture: "vertical-sidebar", overlay: "settings")
         }
 
         // 8. Dark Command Palette (⌘K)
         do {
             let engine = makeSyntheticEngine(theme: .dark, architecture: .verticalSidebar)
             try captureShell(engine: engine, size: windowSize, commandOpen: true, settingsOpen: false, to: outputDir.appendingPathComponent("dark-command-palette.png"))
+            try recordAndVerify(filename: "dark-command-palette.png", expectedSizePt: windowSize, theme: "dark", palette: "monochrome", architecture: "vertical-sidebar", overlay: "command-palette")
         }
 
         // 9. Dark Palettes & Brand Marks Showcase
         do {
+            let showcaseSize = CGSize(width: 920, height: 420)
             try capturePalettesShowcase(to: outputDir.appendingPathComponent("dark-palettes-showcase.png"))
+            try recordAndVerify(filename: "dark-palettes-showcase.png", expectedSizePt: showcaseSize, theme: "dark", palette: "all-5", architecture: "showcase", overlay: "none")
         }
+
+        XCTAssertEqual(manifestEntries.count, 9, "Expected exact 9 deterministic visual reference captures")
+
+        let manifest = VisualCaptureManifest(
+            captureCount: manifestEntries.count,
+            scaleFactor: 2.0,
+            clockFixture: "17:22",
+            fixtureMode: "synthetic-offline-disposable-spaces",
+            captures: manifestEntries
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let manifestData = try encoder.encode(manifest)
+        try manifestData.write(to: outputDir.appendingPathComponent("capture-manifest.json"), options: .atomic)
     }
 
     // MARK: - Synthetic Fixture & Offscreen Rendering Helpers
@@ -395,7 +569,9 @@ final class DesignTokensAndLayoutTests: XCTestCase {
         theme: ThemePreference = .dark,
         architecture: TabArchitecture = .verticalSidebar
     ) -> BrowserEngine {
-        let spaceID = BrowserSpace.engineeringID
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaceID = spaces[0].id
+        XCTAssertFalse(BrowserSpace.productionSeedIDs.contains(spaceID))
         let pinned1 = BrowserTab(
             identity: .space(spaceID),
             isPinned: true,
@@ -440,7 +616,7 @@ final class DesignTokensAndLayoutTests: XCTestCase {
         )
 
         let tabStore = TabStore(
-            spaces: BrowserSpace.defaultSeeds,
+            spaces: spaces,
             initialTabs: [pinned1, pinned2, startTab, tab1, tab2, tab3],
             activeSpaceID: spaceID
         )
@@ -468,6 +644,7 @@ final class DesignTokensAndLayoutTests: XCTestCase {
             engine.updateFavoriteSlot(spaceID: spaceID, slotIndex: idx, title: fav.0, url: fav.1)
         }
 
+        createdEngines.append(engine)
         return engine
     }
 
@@ -576,13 +753,42 @@ final class DesignTokensAndLayoutTests: XCTestCase {
         try pngData.write(to: url, options: .atomic)
     }
 
+    private func verifyRetinaPNGArtifact(
+        at url: URL,
+        expectedPixelWidth: Int,
+        expectedPixelHeight: Int
+    ) throws -> (width: Int, height: Int) {
+        let data = try Data(contentsOf: url)
+        let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        XCTAssertGreaterThanOrEqual(data.count, 24, "PNG artifact truncated: \(url.lastPathComponent)")
+        XCTAssertEqual(Array(data.prefix(8)), pngSignature, "Invalid PNG magic bytes: \(url.lastPathComponent)")
+
+        func readBigEndianUInt32(at offset: Int) -> Int {
+            let b0 = Int(data[offset]) << 24
+            let b1 = Int(data[offset + 1]) << 16
+            let b2 = Int(data[offset + 2]) << 8
+            let b3 = Int(data[offset + 3])
+            return b0 | b1 | b2 | b3
+        }
+
+        let width = readBigEndianUInt32(at: 16)
+        let height = readBigEndianUInt32(at: 20)
+        XCTAssertEqual(width, expectedPixelWidth, "Unexpected PNG pixel width for \(url.lastPathComponent)")
+        XCTAssertEqual(height, expectedPixelHeight, "Unexpected PNG pixel height for \(url.lastPathComponent)")
+        return (width, height)
+    }
+
     private func findWebViewContainer(in view: NSView?) -> WebViewContainerView? {
+        findSubview(ofType: WebViewContainerView.self, in: view)
+    }
+
+    private func findSubview<T: NSView>(ofType type: T.Type, in view: NSView?) -> T? {
         guard let view else { return nil }
-        if let container = view as? WebViewContainerView {
-            return container
+        if let match = view as? T {
+            return match
         }
         for subview in view.subviews {
-            if let found = findWebViewContainer(in: subview) {
+            if let found = findSubview(ofType: type, in: subview) {
                 return found
             }
         }

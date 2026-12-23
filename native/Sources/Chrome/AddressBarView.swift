@@ -1,10 +1,91 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Selectable AppKit Address TextField (Clean ⌘L Full-URL Selection)
+// MARK: - Transport Security Classification (A22 — Decoupled from Private Browsing)
+
+public enum AddressBarTransportStatus: Sendable, Equatable {
+    case startPage
+    case failedHTTPSOrCertificateError
+    case insecureHTTP
+    case verifiedHTTPS
+    case neutral
+
+    public static func resolve(for tab: BrowserTab) -> AddressBarTransportStatus {
+        if tab.isStartPage {
+            return .startPage
+        }
+        if tab.hasFailedHTTPSOrCertificateError {
+            return .failedHTTPSOrCertificateError
+        }
+        if tab.isInsecureHTTP {
+            return .insecureHTTP
+        }
+        if tab.isVerifiedHTTPS {
+            return .verifiedHTTPS
+        }
+        return .neutral
+    }
+
+    public var systemImageName: String {
+        switch self {
+        case .startPage:
+            return "magnifyingglass"
+        case .failedHTTPSOrCertificateError:
+            return "lock.slash.fill"
+        case .insecureHTTP:
+            return "exclamationmark.triangle.fill"
+        case .verifiedHTTPS:
+            return "lock.fill"
+        case .neutral:
+            return "globe"
+        }
+    }
+
+    public var helpText: String {
+        switch self {
+        case .startPage:
+            return "Search or enter URL"
+        case .failedHTTPSOrCertificateError:
+            return "HTTPS or Certificate Error"
+        case .insecureHTTP:
+            return "Not Secure (HTTP)"
+        case .verifiedHTTPS:
+            return "Secure HTTPS connection"
+        case .neutral:
+            return "Web page"
+        }
+    }
+
+    public var statusAccessibilityPhrase: String {
+        switch self {
+        case .startPage:
+            return "Start Page"
+        case .failedHTTPSOrCertificateError:
+            return "HTTPS or certificate error"
+        case .insecureHTTP:
+            return "insecure HTTP connection"
+        case .verifiedHTTPS:
+            return "secure HTTPS connection"
+        case .neutral:
+            return "web page"
+        }
+    }
+
+    public static func accessibilityDescription(for tab: BrowserTab) -> String {
+        let status = resolve(for: tab)
+        if tab.isPrivate {
+            return "Private session, \(status.statusAccessibilityPhrase)"
+        }
+        let phrase = status.statusAccessibilityPhrase
+        return phrase.prefix(1).uppercased() + phrase.dropFirst()
+    }
+}
+
+// MARK: - Selectable AppKit Address TextField (Clean ⌘L Full-URL Selection, A16/A29/A64)
 
 @MainActor
-private struct SequoiaAddressTextField: NSViewRepresentable {
+internal struct SequoiaAddressTextField: NSViewRepresentable {
+    let activeTabID: UUID
     let displayDomain: String
     let fullURLString: String
     let placeholder: String
@@ -17,7 +98,7 @@ private struct SequoiaAddressTextField: NSViewRepresentable {
         Coordinator(self)
     }
 
-    func makeNSView(context: Context) -> NSTextField {
+    func makeNSView(context: Context) -> AddressNSTextField {
         let field = AddressNSTextField()
         field.delegate = context.coordinator
         field.isBordered = false
@@ -31,18 +112,21 @@ private struct SequoiaAddressTextField: NSViewRepresentable {
         field.font = .systemFont(ofSize: 12, weight: .regular)
         field.setAccessibilityLabel("Address bar")
         field.setAccessibilityIdentifier("sequoia.addressBar.field")
-        field.onBecameFirstResponder = { [weak coordinator = context.coordinator] in
+        // A29: Weakly capture both coordinator AND field so AddressNSTextField never retains itself.
+        field.onBecameFirstResponder = { [weak coordinator = context.coordinator, weak field] in
+            guard let field else { return }
             coordinator?.handleFocusGained(field: field)
         }
         applyStyling(to: field)
         context.coordinator.lastIsDark = isDark
         context.coordinator.lastPlaceholder = placeholder
+        context.coordinator.lastActiveTabID = activeTabID
         field.stringValue = displayDomain
         context.coordinator.lastFocusRequestID = focusRequestID
         return field
     }
 
-    func updateNSView(_ nsView: NSTextField, context: Context) {
+    func updateNSView(_ nsView: AddressNSTextField, context: Context) {
         context.coordinator.parent = self
         if isDark != context.coordinator.lastIsDark || placeholder != context.coordinator.lastPlaceholder {
             applyStyling(to: nsView)
@@ -50,26 +134,55 @@ private struct SequoiaAddressTextField: NSViewRepresentable {
             context.coordinator.lastPlaceholder = placeholder
         }
 
+        // A16 & A64: Reset editing draft and resign first responder cleanly on tab switch
+        // so previous tab text can never bleed across tabs or browsing identities.
+        if context.coordinator.lastActiveTabID != activeTabID {
+            context.coordinator.lastActiveTabID = activeTabID
+            context.coordinator.isEditing = false
+            let expectedDomain = displayDomain
+            if nsView.currentEditor() != nil {
+                DispatchQueue.main.async { [weak nsView, weak coordinator = context.coordinator] in
+                    guard let nsView else { return }
+                    if nsView.currentEditor() != nil {
+                        nsView.window?.makeFirstResponder(nil)
+                    }
+                    if nsView.stringValue != expectedDomain {
+                        nsView.stringValue = expectedDomain
+                    }
+                    coordinator?.setFocusedDeferred(false)
+                }
+            } else {
+                if nsView.stringValue != expectedDomain {
+                    nsView.stringValue = expectedDomain
+                }
+                context.coordinator.setFocusedDeferred(false)
+            }
+        }
+
         if context.coordinator.lastFocusRequestID != focusRequestID {
             context.coordinator.lastFocusRequestID = focusRequestID
-            if let window = nsView.window {
-                nsView.stringValue = fullURLString
+            let targetFullURL = fullURLString
+            DispatchQueue.main.async { [weak nsView, weak coordinator = context.coordinator] in
+                guard let nsView, let window = nsView.window else { return }
+                nsView.stringValue = targetFullURL
                 window.makeFirstResponder(nsView)
-                if let editor = nsView.currentEditor() {
-                    editor.selectAll(nil)
-                }
-                if !isFocused {
-                    isFocused = true
-                }
+                nsView.currentEditor()?.selectAll(nil)
+                coordinator?.isEditing = true
+                coordinator?.setFocusedDeferred(true)
             }
             return
         }
 
-        if !isFocused && nsView.currentEditor() == nil {
+        if !isFocused && !context.coordinator.isEditing && nsView.currentEditor() == nil {
             if nsView.stringValue != displayDomain {
                 nsView.stringValue = displayDomain
             }
         }
+    }
+
+    static func dismantleNSView(_ nsView: AddressNSTextField, coordinator: Coordinator) {
+        nsView.onBecameFirstResponder = nil
+        nsView.delegate = nil
     }
 
     private func applyStyling(to field: NSTextField) {
@@ -90,31 +203,40 @@ private struct SequoiaAddressTextField: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: SequoiaAddressTextField
         var lastFocusRequestID: UUID = UUID()
+        var lastActiveTabID: UUID?
         var lastIsDark: Bool?
         var lastPlaceholder: String?
+        var isEditing: Bool = false
 
         init(_ parent: SequoiaAddressTextField) {
             self.parent = parent
         }
 
+        func setFocusedDeferred(_ focused: Bool) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.parent.isFocused != focused {
+                    self.parent.isFocused = focused
+                }
+            }
+        }
+
         func handleFocusGained(field: NSTextField) {
+            isEditing = true
             let full = parent.fullURLString
             if field.stringValue != full {
                 field.stringValue = full
             }
-            if !parent.isFocused {
-                parent.isFocused = true
-            }
-            DispatchQueue.main.async {
-                field.currentEditor()?.selectAll(nil)
+            setFocusedDeferred(true)
+            DispatchQueue.main.async { [weak field] in
+                field?.currentEditor()?.selectAll(nil)
             }
         }
 
         func controlTextDidBeginEditing(_ obj: Notification) {
             guard let field = obj.object as? NSTextField else { return }
-            if !parent.isFocused {
-                parent.isFocused = true
-            }
+            isEditing = true
+            setFocusedDeferred(true)
             if field.stringValue == parent.displayDomain && parent.displayDomain != parent.fullURLString {
                 field.stringValue = parent.fullURLString
                 field.currentEditor()?.selectAll(nil)
@@ -123,22 +245,23 @@ private struct SequoiaAddressTextField: NSViewRepresentable {
 
         func controlTextDidEndEditing(_ obj: Notification) {
             guard let field = obj.object as? NSTextField else { return }
-            if parent.isFocused {
-                parent.isFocused = false
-            }
+            isEditing = false
+            setFocusedDeferred(false)
             field.stringValue = parent.displayDomain
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
             if commandSelector == #selector(NSResponder.insertNewline(_:)) {
                 let submitted = control.stringValue
-                parent.isFocused = false
+                isEditing = false
+                setFocusedDeferred(false)
                 control.window?.makeFirstResponder(nil)
                 parent.onSubmit(submitted)
                 return true
             }
             if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-                parent.isFocused = false
+                isEditing = false
+                setFocusedDeferred(false)
                 if let field = control as? NSTextField {
                     field.stringValue = parent.displayDomain
                 }
@@ -151,7 +274,7 @@ private struct SequoiaAddressTextField: NSViewRepresentable {
 }
 
 @MainActor
-private final class AddressNSTextField: NSTextField {
+internal final class AddressNSTextField: NSTextField {
     var onBecameFirstResponder: (() -> Void)?
 
     override func becomeFirstResponder() -> Bool {
@@ -222,6 +345,7 @@ public struct AddressBarView: View {
                 leadingStatusIcon
 
                 SequoiaAddressTextField(
+                    activeTabID: activeTab.id,
                     displayDomain: activeTab.url != nil ? engine.activeDisplayDomain : "",
                     fullURLString: activeTab.url?.absoluteString ?? "",
                     placeholder: "Search or enter URL",
@@ -303,6 +427,11 @@ public struct AddressBarView: View {
             y: 1
         )
         .onHover { isHovered = $0 }
+        .onChange(of: activeTab.id) { _, _ in
+            if isFocused {
+                isFocused = false
+            }
+        }
         .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: isFocused)
         .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: isHovered)
         .accessibilityElement(children: .contain)
@@ -311,29 +440,36 @@ public struct AddressBarView: View {
 
     @ViewBuilder
     private var leadingStatusIcon: some View {
-        if activeTab.isPrivate {
-            Image(systemName: "eye.slash.fill")
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(Color(hex: isDark ? "#C084FC" : "#7E22CE"))
-                .help("Private Browsing")
-                .accessibilityLabel("Private Browsing")
-        } else if activeTab.isInsecureHTTP {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(Color(hex: isDark ? "#FB923C" : "#EA580C"))
-                .help("Not Secure (HTTP)")
-                .accessibilityLabel("Insecure HTTP connection")
-        } else if activeTab.url != nil {
-            Image(systemName: "lock.fill")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(theme.textMuted)
-                .help("Secure HTTPS connection")
-                .accessibilityLabel("Secure HTTPS connection")
-        } else {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(theme.textMuted)
+        let status = AddressBarTransportStatus.resolve(for: activeTab)
+        let accessibilitySummary = AddressBarTransportStatus.accessibilityDescription(for: activeTab)
+
+        HStack(spacing: 4) {
+            if activeTab.isPrivate {
+                Image(systemName: "eye.slash.fill")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color(hex: isDark ? "#C084FC" : "#7E22CE"))
+                    .accessibilityHidden(true)
+            }
+
+            Image(systemName: status.systemImageName)
+                .font(.system(size: status == .verifiedHTTPS ? 10 : 10.5, weight: .medium))
+                .foregroundStyle(transportStatusColor(for: status))
                 .accessibilityHidden(true)
+        }
+        .help(activeTab.isPrivate ? "Private Browsing — \(status.helpText)" : status.helpText)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilitySummary)
+        .accessibilityIdentifier("sequoia.addressBar.trustStatus")
+    }
+
+    private func transportStatusColor(for status: AddressBarTransportStatus) -> Color {
+        switch status {
+        case .failedHTTPSOrCertificateError:
+            return Color(hex: isDark ? "#F87171" : "#DC2626")
+        case .insecureHTTP:
+            return Color(hex: isDark ? "#FB923C" : "#EA580C")
+        case .startPage, .verifiedHTTPS, .neutral:
+            return theme.textMuted
         }
     }
 }
@@ -485,6 +621,7 @@ public struct TabAudioIndicatorButton: View {
     public let tabTitle: String
     public let accentColor: Color
     public let isDark: Bool
+    public let isControlAvailable: Bool
     public let onToggleMute: () -> Void
 
     @State private var isHovered = false
@@ -494,42 +631,56 @@ public struct TabAudioIndicatorButton: View {
         tabTitle: String,
         accentColor: Color,
         isDark: Bool,
+        isControlAvailable: Bool = false,
         onToggleMute: @escaping () -> Void
     ) {
         self.isMuted = isMuted
         self.tabTitle = tabTitle
         self.accentColor = accentColor
         self.isDark = isDark
+        self.isControlAvailable = isControlAvailable
         self.onToggleMute = onToggleMute
     }
 
     public var body: some View {
-        Button(action: onToggleMute) {
-            Group {
-                if isMuted {
-                    Image(systemName: "speaker.slash.fill")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(SequoiaThemeTokens.tokens(isDark: isDark).textMuted)
-                } else {
-                    HStack(alignment: .bottom, spacing: 1.5) {
-                        Capsule().fill(accentColor).frame(width: 2, height: 6)
-                        Capsule().fill(accentColor).frame(width: 2, height: 10)
-                        Capsule().fill(accentColor).frame(width: 2, height: 7.5)
-                    }
-                    .frame(height: 10, alignment: .bottom)
-                }
+        if isControlAvailable {
+            Button(action: onToggleMute) {
+                indicatorGlyph
+                    .frame(width: 16, height: 16)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(isHovered ? SequoiaThemeTokens.tokens(isDark: isDark).controlHoverFill.color : Color.clear)
+                    )
             }
-            .frame(width: 16, height: 16)
-            .background(
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(isHovered ? SequoiaThemeTokens.tokens(isDark: isDark).controlHoverFill.color : Color.clear)
-            )
+            .buttonStyle(.plain)
+            .onHover { isHovered = $0 }
+            .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: isHovered)
+            .help(isMuted ? "Unmute tab audio" : "Mute tab audio")
+            .accessibilityLabel(isMuted ? "Unmute \(tabTitle)" : "Mute \(tabTitle)")
+        } else {
+            // A28: Do not present a fake clickable mute control before Phase 5 audio controls land.
+            indicatorGlyph
+                .frame(width: 16, height: 16)
+                .opacity(0.75)
+                .help("Audio controls arrive in Phase 5")
+                .accessibilityLabel("\(tabTitle) audio indicator (controls available in Phase 5)")
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: isHovered)
-        .help(isMuted ? "Unmute tab audio" : "Mute tab audio")
-        .accessibilityLabel(isMuted ? "Unmute \(tabTitle)" : "Mute \(tabTitle)")
+    }
+
+    @ViewBuilder
+    private var indicatorGlyph: some View {
+        if isMuted {
+            Image(systemName: "speaker.slash.fill")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(SequoiaThemeTokens.tokens(isDark: isDark).textMuted)
+        } else {
+            HStack(alignment: .bottom, spacing: 1.5) {
+                Capsule().fill(accentColor).frame(width: 2, height: 6)
+                Capsule().fill(accentColor).frame(width: 2, height: 10)
+                Capsule().fill(accentColor).frame(width: 2, height: 7.5)
+            }
+            .frame(height: 10, alignment: .bottom)
+        }
     }
 }
 
@@ -606,9 +757,11 @@ public struct SpaceSwitcherDotsView: View {
 @MainActor
 public struct PrivateModePillView: View {
     public let isDark: Bool
+    public let onClosePrivateSession: (() -> Void)?
 
-    public init(isDark: Bool) {
+    public init(isDark: Bool, onClosePrivateSession: (() -> Void)? = nil) {
         self.isDark = isDark
+        self.onClosePrivateSession = onClosePrivateSession
     }
 
     public var body: some View {
@@ -618,13 +771,79 @@ public struct PrivateModePillView: View {
                 .font(.system(size: 9, weight: .semibold))
             Text("Private")
                 .font(.system(size: 10, weight: .semibold))
+            if let onClosePrivateSession {
+                Button(action: onClosePrivateSession) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8, weight: .bold))
+                        .padding(2)
+                }
+                .buttonStyle(.plain)
+                .help("Close Private Session")
+                .accessibilityLabel("Close Private Session")
+                .accessibilityIdentifier("sequoia.chrome.closePrivateSession")
+            }
         }
         .foregroundStyle(purple)
         .padding(.horizontal, 7)
         .padding(.vertical, 2.5)
         .background(Capsule(style: .continuous).fill(purple.opacity(isDark ? 0.16 : 0.12)))
+        .contextMenu {
+            if let onClosePrivateSession {
+                Button("Close Private Session", role: .destructive) {
+                    onClosePrivateSession()
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("Private Browsing active")
         .accessibilityIdentifier("sequoia.chrome.privatePill")
+    }
+}
+
+/// Compact pill allowing one-click return to an open Private session when viewing a normal Space (A09).
+@MainActor
+public struct PrivateSessionReturnButton: View {
+    public let engine: BrowserEngine
+    public let isDark: Bool
+
+    public init(engine: BrowserEngine, isDark: Bool) {
+        self.engine = engine
+        self.isDark = isDark
+    }
+
+    public var body: some View {
+        if engine.hasActivePrivateSession && !engine.activeTab.isPrivate {
+            let purple = Color(hex: isDark ? "#C084FC" : "#7E22CE")
+            Button {
+                engine.switchToActivePrivateSession()
+            } label: {
+                HStack(spacing: 3.5) {
+                    Image(systemName: "eye.slash.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text("\(engine.privateTabCount)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                }
+                .foregroundStyle(purple)
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 2.5)
+                .background(Capsule(style: .continuous).fill(purple.opacity(isDark ? 0.16 : 0.12)))
+                .overlay(Capsule(style: .continuous).strokeBorder(purple.opacity(0.28), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                Button("Switch to Private Session") {
+                    engine.switchToActivePrivateSession()
+                }
+                Divider()
+                Button("Close Private Session", role: .destructive) {
+                    engine.closeActivePrivateSession()
+                }
+            }
+            .help("Return to active Private Session (\(engine.privateTabCount) \(engine.privateTabCount == 1 ? "tab" : "tabs"))")
+            .accessibilityLabel("Switch to active Private Session, \(engine.privateTabCount) tabs")
+            .accessibilityIdentifier("sequoia.chrome.returnPrivateSession")
+        }
     }
 }
 
@@ -650,14 +869,22 @@ public struct DownloadsTriggerButton: View {
     public var body: some View {
         if engine.hasActiveDownloads || !engine.downloads.isEmpty {
             let accent = engine.settings.paletteID.tokens.accent(isDark: isDark)
+            let isPrivate = engine.activeTab.isPrivate
+            let helpLabel = engine.hasActiveDownloads
+                ? (isPrivate ? "Private Downloads (In Progress)" : "Downloads (In Progress)")
+                : (isPrivate ? "Private Downloads" : "Downloads")
+            let a11yLabel = engine.hasActiveDownloads
+                ? (isPrivate ? "Private downloads in progress" : "Downloads in progress")
+                : (isPrivate ? "Open Private Downloads" : "Open Downloads")
+
             ChromeIconButton(
                 systemName: engine.hasActiveDownloads ? "arrow.down.circle.fill" : "arrow.down.circle",
                 size: size,
                 iconSize: 12.5,
                 isDark: isDark,
                 tintOverride: engine.hasActiveDownloads ? accent : nil,
-                helpText: engine.hasActiveDownloads ? "Downloads (In Progress)" : "Downloads",
-                accessibilityLabelText: engine.hasActiveDownloads ? "Downloads in progress" : "Open Downloads",
+                helpText: helpLabel,
+                accessibilityLabelText: a11yLabel,
                 accessibilityID: "sequoia.chrome.downloads",
                 action: action
             )

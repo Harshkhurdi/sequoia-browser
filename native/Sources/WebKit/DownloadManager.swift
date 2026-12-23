@@ -3,96 +3,24 @@ import Foundation
 import Observation
 import WebKit
 
-/// Sanitizes untrusted server-supplied filenames and resolves collision-free local paths
-/// so downloads never traverse directories, create dotfiles, or silently overwrite files.
+/// Thin wrapper delegating download filename sanitization and collision resolution to the single
+/// authoritative `PrivacyBoundary` implementation (A26 — zero duplicated/divergent rules).
 public struct DownloadFilenameSanitizer: Sendable {
-    private static let maxFilenameLength = 200
-    private static let forbiddenCharacters = CharacterSet(charactersIn: ":/\\*?\"<>|")
-
     public static func sanitize(_ raw: String?) -> String {
         guard let raw, !raw.isEmpty else {
-            return "download"
+            return PrivacyBoundary.fallbackDownloadFilename
         }
-
-        // Normalize Windows and POSIX path separators and isolate only the last path component.
-        let normalizedSeparators = raw.replacingOccurrences(of: "\\", with: "/")
-        let lastComponent = normalizedSeparators
-            .split(separator: "/", omittingEmptySubsequences: true)
-            .last
-            .map(String.init) ?? ""
-
-        // Strip ASCII control characters (including NUL, CR, LF) and filesystem-unsafe punctuation.
-        var filteredScalars: [UnicodeScalar] = []
-        filteredScalars.reserveCapacity(lastComponent.unicodeScalars.count)
-        for scalar in lastComponent.unicodeScalars {
-            if scalar.value < 0x20 || scalar.value == 0x7F {
-                continue
-            }
-            if forbiddenCharacters.contains(scalar) {
-                continue
-            }
-            filteredScalars.append(scalar)
-        }
-
-        var cleaned = String(String.UnicodeScalarView(filteredScalars))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        // Strip leading dots so `.env`, `..hidden`, or `..` can never be suggested.
-        while cleaned.hasPrefix(".") {
-            cleaned.removeFirst()
-        }
-
-        // Strip trailing dots and whitespace.
-        while cleaned.hasSuffix(".") || cleaned.hasSuffix(" ") {
-            cleaned.removeLast()
-        }
-
-        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
-            return "download"
-        }
-
-        if cleaned.count > maxFilenameLength {
-            let ext = (cleaned as NSString).pathExtension
-            if !ext.isEmpty && ext.count < 20 {
-                let stemLimit = max(1, maxFilenameLength - ext.count - 1)
-                let stem = String((cleaned as NSString).deletingPathExtension.prefix(stemLimit))
-                cleaned = "\(stem).\(ext)"
-            } else {
-                cleaned = String(cleaned.prefix(maxFilenameLength))
-            }
-        }
-
-        return cleaned
+        return PrivacyBoundary.sanitizeDownloadFilename(raw)
     }
 
-    /// Returns `desiredURL` if no file exists there, or appends ` (1)`, ` (2)`, ... before the
-    /// extension so an existing user file is never silently overwritten.
     public static func collisionFreeURL(
         for desiredURL: URL,
         fileManager: FileManager = .default
     ) -> URL {
-        guard fileManager.fileExists(atPath: desiredURL.path) else {
-            return desiredURL
-        }
-
-        let directory = desiredURL.deletingLastPathComponent()
-        let ext = desiredURL.pathExtension
-        let stem = desiredURL.deletingPathExtension().lastPathComponent
-
-        for suffix in 1...10_000 {
-            let candidateName = ext.isEmpty
-                ? "\(stem) (\(suffix))"
-                : "\(stem) (\(suffix)).\(ext)"
-            let candidate = directory.appendingPathComponent(candidateName)
-            if !fileManager.fileExists(atPath: candidate.path) {
-                return candidate
-            }
-        }
-
-        let fallbackName = ext.isEmpty
-            ? "\(stem) (\(UUID().uuidString.prefix(8)))"
-            : "\(stem) (\(UUID().uuidString.prefix(8))).\(ext)"
-        return directory.appendingPathComponent(fallbackName)
+        PrivacyBoundary.resolveCollisionFreeDestination(
+            desiredURL: desiredURL,
+            fileManager: fileManager
+        )
     }
 }
 
@@ -113,7 +41,7 @@ public struct SystemDownloadDestinationChooser: DownloadDestinationChoosing, Sen
         }
 
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = DownloadFilenameSanitizer.sanitize(suggestedFilename)
+        panel.nameFieldStringValue = PrivacyBoundary.sanitizeDownloadFilename(suggestedFilename)
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
         if isPrivate {
@@ -170,13 +98,13 @@ public struct SystemFileUploadChooser: FileUploadChoosing, Sendable {
 
 /// Main-actor WebKit download coordinator implementing `WKDownloadDelegate`.
 ///
-/// Security & privacy invariants (`SECURITY.md`, `PRIVACY.md`):
-/// - Every `suggestedFilename` is sanitized before reaching `NSSavePanel` or disk.
-/// - Never overwrites silently and never launches, executes, or extracts downloads automatically.
-/// - Normal downloads persist scoped metadata in `storage`; private downloads stay strictly in
-///   memory, never store security-scoped bookmarks or DB rows, and are purged when the private
-///   session ends.
-/// - Removing a download record NEVER deletes the user's downloaded file on disk.
+/// Security & privacy invariants (`SECURITY.md`, `PRIVACY.md`, A10, A23–A27, A59):
+/// - Every `suggestedFilename` is sanitized via `PrivacyBoundary.sanitizeDownloadFilename`.
+/// - Respects exact user-authorized `NSSavePanel` URLs in production and prevents silent overwrites.
+/// - Never launches, executes, or extracts downloads automatically.
+/// - Normal downloads persist scoped metadata via a serialized write queue; private downloads stay
+///   strictly in memory, never store bookmarks or DB rows, and are purged when the private session ends.
+/// - Removing or clearing download records NEVER deletes the user's downloaded files on disk.
 @MainActor
 @Observable
 public final class DownloadManager: NSObject, WKDownloadDelegate {
@@ -188,10 +116,14 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
     }
 
     public private(set) var downloads: [DownloadRecord] = []
+    public var lastActionError: DownloadActionError?
 
     public var hasActiveDownloads: Bool {
         downloads.contains(where: { $0.state == .inProgress })
     }
+
+    @ObservationIgnored
+    public var onPersistenceError: (@MainActor (String) -> Void)?
 
     @ObservationIgnored
     private let storage: BrowserStorageManaging
@@ -211,6 +143,18 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
     @ObservationIgnored
     private var privateSessionByDownloadID: [UUID: UUID] = [:]
 
+    @ObservationIgnored
+    private var cancelledOrClearedDownloadIDs: Set<UUID> = []
+
+    @ObservationIgnored
+    private var destroyedPrivateSessionIDs: Set<UUID> = []
+
+    @ObservationIgnored
+    private var clearingGeneration: UInt64 = 0
+
+    @ObservationIgnored
+    private var lastPersistenceTask: Task<Void, Never>?
+
     public init(
         storage: BrowserStorageManaging = NoOpBrowserStorage(),
         destinationChooser: DownloadDestinationChoosing? = nil,
@@ -222,7 +166,11 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
         super.init()
     }
 
-    // MARK: - Scoped Queries
+    public func dismissActionError() {
+        lastActionError = nil
+    }
+
+    // MARK: - Scoped Queries (A23)
 
     public func downloads(for identity: BrowsingIdentity) -> [DownloadRecord] {
         switch identity {
@@ -231,6 +179,10 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
         case .privateSession(let sessionID):
             return downloads.filter { $0.isPrivate && privateSessionByDownloadID[$0.id] == sessionID }
         }
+    }
+
+    public func hasActiveDownloads(for identity: BrowsingIdentity) -> Bool {
+        downloads(for: identity).contains(where: { $0.state == .inProgress })
     }
 
     // MARK: - Attachment & Lifecycle
@@ -287,6 +239,7 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
         )
         downloads.insert(record, at: 0)
         if let privateSessionID = identity.privateSessionID {
+            destroyedPrivateSessionIDs.remove(privateSessionID)
             privateSessionByDownloadID[id] = privateSessionID
         }
         activeDownloads[id] = ActiveDownload(
@@ -299,13 +252,15 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
     }
 
     public func cancelDownload(id: UUID) {
-        if let active = activeDownloads[id] {
-            invalidateObservers(for: id)
+        cancelledOrClearedDownloadIDs.insert(id)
+        if let active = activeDownloads.removeValue(forKey: id) {
+            for token in active.progressObservers {
+                token.invalidate()
+            }
             active.wkDownload?.cancel { _ in }
             if let wkDownload = active.wkDownload {
                 downloadIDByWKDownload.removeValue(forKey: ObjectIdentifier(wkDownload))
             }
-            activeDownloads.removeValue(forKey: id)
         }
 
         if let index = downloads.firstIndex(where: { $0.id == id }) {
@@ -315,11 +270,20 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
         }
     }
 
+    public func cancelAllActiveDownloads() {
+        let ids = Array(activeDownloads.keys)
+        for id in ids {
+            cancelDownload(id: id)
+        }
+    }
+
     public func clearPrivateDownloads(for sessionID: UUID) {
+        destroyedPrivateSessionIDs.insert(sessionID)
         let matchingIDs = privateSessionByDownloadID.compactMap { downloadID, sid in
             sid == sessionID ? downloadID : nil
         }
         for downloadID in matchingIDs {
+            cancelledOrClearedDownloadIDs.insert(downloadID)
             if let active = activeDownloads.removeValue(forKey: downloadID) {
                 for token in active.progressObservers {
                     token.invalidate()
@@ -335,7 +299,36 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
         downloads.removeAll(where: { removedSet.contains($0.id) })
     }
 
+    /// Cancels active normal downloads for the target Space (or all normal Spaces if `nil`),
+    /// advances the clearing fence so late writes cannot resurrect records, and clears in-memory rows
+    /// without EVER deleting user files on disk (A24).
     public func clearNormalDownloadRecords(for spaceID: UUID?) {
+        clearingGeneration &+= 1
+        let matchingActiveIDs = activeDownloads.compactMap { id, active -> UUID? in
+            guard case .space(let activeSpaceID) = active.identity else { return nil }
+            if let spaceID, activeSpaceID != spaceID { return nil }
+            return id
+        }
+        for downloadID in matchingActiveIDs {
+            cancelledOrClearedDownloadIDs.insert(downloadID)
+            if let active = activeDownloads.removeValue(forKey: downloadID) {
+                for token in active.progressObservers {
+                    token.invalidate()
+                }
+                active.wkDownload?.cancel { _ in }
+                if let wkDownload = active.wkDownload {
+                    downloadIDByWKDownload.removeValue(forKey: ObjectIdentifier(wkDownload))
+                }
+            }
+        }
+
+        let removedIDs = downloads.compactMap { record -> UUID? in
+            guard !record.isPrivate else { return nil }
+            if let spaceID, record.spaceID != spaceID { return nil }
+            return record.id
+        }
+        cancelledOrClearedDownloadIDs.formUnion(removedIDs)
+
         downloads.removeAll { record in
             guard !record.isPrivate else { return false }
             if let spaceID {
@@ -345,6 +338,8 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
         }
     }
 
+    /// Loads persisted normal downloads for a Space and reconciles any stale `.inProgress` rows
+    /// with no live `WKDownload` handle into `.failed("Interrupted when browser closed")` (A25).
     public func loadNormalDownloads(for spaceID: UUID) async {
         let persisted = (try? await storage.listDownloads(spaceID: spaceID)) ?? []
         let activeNormalForSpace = downloads.filter {
@@ -352,14 +347,26 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
         }
         let activeIDs = Set(activeNormalForSpace.map(\.id))
 
+        var reconciledPersisted: [DownloadRecord] = []
+        reconciledPersisted.reserveCapacity(persisted.count)
+        for var record in persisted where !activeIDs.contains(record.id) {
+            if record.state == .inProgress {
+                record.state = .failed
+                record.errorMessage = "Interrupted when browser closed"
+                persistIfNormal(record)
+            }
+            reconciledPersisted.append(record)
+        }
+
         // Preserve other spaces and any in-memory private downloads.
         let otherRecords = downloads.filter { $0.isPrivate || $0.spaceID != spaceID }
-        let mergedForSpace = activeNormalForSpace + persisted.filter { !activeIDs.contains($0.id) }
+        let mergedForSpace = activeNormalForSpace + reconciledPersisted
         downloads = (mergedForSpace + otherRecords).sorted { $0.startedAt > $1.startedAt }
     }
 
     /// Removes the download entry from UI and storage without EVER deleting the downloaded file on disk.
     public func removeDownloadRecord(id: UUID) {
+        cancelledOrClearedDownloadIDs.insert(id)
         if let active = activeDownloads.removeValue(forKey: id) {
             for token in active.progressObservers {
                 token.invalidate()
@@ -375,24 +382,59 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
         let removed = downloads.remove(at: index)
         if !removed.isPrivate {
             let storage = self.storage
-            Task {
-                try? await storage.deleteDownload(id: removed.id)
+            enqueuePersistenceWrite(generation: clearingGeneration) {
+                try await storage.deleteDownload(id: removed.id)
             }
         }
     }
 
-    public func openDownloadedFileExplicitly(id: UUID) {
-        guard !runtime.isRunningTests else { return }
-        withResolvedCompletedFileURL(for: id) { url in
-            NSWorkspace.shared.open(url)
+    public func flushPendingPersistenceWrites() async {
+        if let task = lastPersistenceTask {
+            await task.value
         }
     }
 
-    public func revealDownloadedFileInFinder(id: UUID) {
-        guard !runtime.isRunningTests else { return }
-        withResolvedCompletedFileURL(for: id) { url in
-            NSWorkspace.shared.activateFileViewerSelecting([url])
+    @discardableResult
+    public func openDownloadedFileExplicitly(id: UUID) -> Result<Void, DownloadActionError> {
+        let result = withResolvedCompletedFileURL(for: id) { url, filename in
+            guard !runtime.isRunningTests else {
+                return .success(())
+            }
+            if NSWorkspace.shared.open(url) {
+                return .success(())
+            }
+            return .failure(
+                DownloadActionError(
+                    downloadID: id,
+                    message: "macOS could not open \"\(filename)\"."
+                )
+            )
         }
+        switch result {
+        case .success:
+            lastActionError = nil
+        case .failure(let error):
+            lastActionError = error
+        }
+        return result
+    }
+
+    @discardableResult
+    public func revealDownloadedFileInFinder(id: UUID) -> Result<Void, DownloadActionError> {
+        let result = withResolvedCompletedFileURL(for: id) { url, _ in
+            guard !runtime.isRunningTests else {
+                return .success(())
+            }
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+            return .success(())
+        }
+        switch result {
+        case .success:
+            lastActionError = nil
+        case .failure(let error):
+            lastActionError = error
+        }
+        return result
     }
 
     // MARK: - WKDownloadDelegate
@@ -450,12 +492,16 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
         expectedTotalBytes: Int64?
     ) async -> URL? {
         guard let active = activeDownloads[downloadID],
+              !cancelledOrClearedDownloadIDs.contains(downloadID),
               let index = downloads.firstIndex(where: { $0.id == downloadID })
         else {
             return nil
         }
 
-        let sanitized = DownloadFilenameSanitizer.sanitize(suggestedFilename)
+        let startGeneration = clearingGeneration
+        let identity = active.identity
+
+        let sanitized = PrivacyBoundary.sanitizeDownloadFilename(suggestedFilename)
         downloads[index].filename = sanitized
         if let expectedTotalBytes {
             downloads[index].totalBytes = expectedTotalBytes
@@ -463,10 +509,25 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
 
         let chosenURL = await destinationChooser.chooseDestination(
             suggestedFilename: sanitized,
-            isPrivate: active.identity.isPrivate
+            isPrivate: identity.isPrivate
         )
 
+        // A24: Revalidate after suspending on the Save Panel — abort cleanly if cancelled, removed,
+        // cleared, or if the owning private session was destroyed while the panel was open!
+        guard activeDownloads[downloadID] != nil,
+              !cancelledOrClearedDownloadIDs.contains(downloadID),
+              clearingGeneration == startGeneration
+        else {
+            return nil
+        }
+        if case .privateSession(let sessionID) = identity,
+           destroyedPrivateSessionIDs.contains(sessionID)
+        {
+            return nil
+        }
+
         guard let chosenURL else {
+            cancelledOrClearedDownloadIDs.insert(downloadID)
             invalidateObservers(for: downloadID)
             if let removedActive = activeDownloads.removeValue(forKey: downloadID),
                let wkDownload = removedActive.wkDownload
@@ -479,16 +540,26 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
             return nil
         }
 
-        let finalURL = DownloadFilenameSanitizer.collisionFreeURL(for: chosenURL)
-        let bookmarkData: Data?
-        if active.identity.isPrivate {
-            bookmarkData = nil
+        // A26: Respect the exact sandbox-authorized URL chosen in interactive NSSavePanel (macOS prompts
+        // before overwriting); apply collision-free resolution for non-interactive/test choosers.
+        let finalURL: URL
+        if runtime.isRunningTests {
+            finalURL = PrivacyBoundary.resolveCollisionFreeDestination(desiredURL: chosenURL)
         } else {
+            finalURL = chosenURL
+        }
+
+        let bookmarkData: Data?
+        if identity.isPrivate {
+            bookmarkData = nil
+        } else if FileManager.default.fileExists(atPath: finalURL.path) {
             bookmarkData = try? finalURL.bookmarkData(
                 options: .withSecurityScope,
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil
             )
+        } else {
+            bookmarkData = nil
         }
 
         if let currentIndex = downloads.firstIndex(where: { $0.id == downloadID }) {
@@ -496,9 +567,7 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
             downloads[currentIndex].filename = finalURL.lastPathComponent
             downloads[currentIndex].destinationBookmark = bookmarkData
             let updated = downloads[currentIndex]
-            if !updated.isPrivate {
-                try? await storage.upsertDownload(updated)
-            }
+            persistIfNormal(updated, generation: startGeneration)
         }
 
         return finalURL
@@ -507,6 +576,7 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
     internal func completeDownload(id: UUID) {
         invalidateObservers(for: id)
         activeDownloads.removeValue(forKey: id)
+        guard !cancelledOrClearedDownloadIDs.contains(id) else { return }
 
         guard let index = downloads.firstIndex(where: { $0.id == id }) else { return }
         downloads[index].state = .completed
@@ -514,7 +584,7 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
             downloads[index].receivedBytes = max(downloads[index].receivedBytes, total)
         }
 
-        // Capture a security-scoped bookmark once the file exists on disk (normal downloads only).
+        // Capture a security-scoped bookmark once WebKit finishes writing the file (normal downloads only).
         if !downloads[index].isPrivate,
            downloads[index].destinationBookmark == nil,
            let destinationURL = downloads[index].destinationURL,
@@ -534,6 +604,7 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
     internal func failDownload(id: UUID, error: any Error) {
         invalidateObservers(for: id)
         activeDownloads.removeValue(forKey: id)
+        guard !cancelledOrClearedDownloadIDs.contains(id) else { return }
 
         guard let index = downloads.firstIndex(where: { $0.id == id }) else { return }
         let nsError = error as NSError
@@ -567,37 +638,104 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
         activeDownloads[id]?.progressObservers = []
     }
 
-    private func persistIfNormal(_ record: DownloadRecord) {
+    private func persistIfNormal(_ record: DownloadRecord, generation: UInt64? = nil) {
         guard !record.isPrivate else { return }
+        let expectedGeneration = generation ?? clearingGeneration
         let storage = self.storage
-        Task {
-            try? await storage.upsertDownload(record)
+        enqueuePersistenceWrite(generation: expectedGeneration) {
+            try await storage.upsertDownload(record)
         }
     }
 
-    private func withResolvedCompletedFileURL(for id: UUID, action: (URL) -> Void) {
-        guard let record = downloads.first(where: { $0.id == id }),
-              record.state == .completed
-        else {
-            return
+    private func enqueuePersistenceWrite(
+        generation: UInt64,
+        operation: @escaping @Sendable () async throws -> Void
+    ) {
+        let previous = lastPersistenceTask
+        let next = Task { @MainActor [weak self] in
+            if let previous {
+                await previous.value
+            }
+            guard let self, !Task.isCancelled, self.clearingGeneration == generation else {
+                return
+            }
+            do {
+                try await operation()
+            } catch is CancellationError {
+                return
+            } catch let storageError as StorageRuntimeError {
+                if case .rejectedByPrivacyPolicy = storageError {
+                    return
+                }
+                self.onPersistenceError?(storageError.localizedDescription)
+            } catch {
+                self.onPersistenceError?(error.localizedDescription)
+            }
+        }
+        lastPersistenceTask = next
+    }
+
+    private func withResolvedCompletedFileURL(
+        for id: UUID,
+        action: (URL, String) -> Result<Void, DownloadActionError>
+    ) -> Result<Void, DownloadActionError> {
+        guard let index = downloads.firstIndex(where: { $0.id == id }) else {
+            return .failure(
+                DownloadActionError(downloadID: id, message: "Download record is no longer available.")
+            )
+        }
+        let record = downloads[index]
+        guard record.state == .completed else {
+            return .failure(
+                DownloadActionError(
+                    downloadID: id,
+                    message: "Wait for \"\(record.filename)\" to finish downloading first."
+                )
+            )
         }
 
         var resolvedURL: URL?
+        var resolvedFromBookmark = false
+        var bookmarkIsStale = false
+        var bookmarkFailureReason: String?
+
         if let bookmarkData = record.destinationBookmark {
-            var isStale = false
-            resolvedURL = try? URL(
-                resolvingBookmarkData: bookmarkData,
-                options: .withSecurityScope,
-                relativeTo: nil,
-                bookmarkDataIsStale: &isStale
-            )
+            do {
+                resolvedURL = try URL(
+                    resolvingBookmarkData: bookmarkData,
+                    options: .withSecurityScope,
+                    relativeTo: nil,
+                    bookmarkDataIsStale: &bookmarkIsStale
+                )
+                resolvedFromBookmark = true
+            } catch {
+                bookmarkFailureReason = error.localizedDescription
+            }
         }
+
         if resolvedURL == nil {
             resolvedURL = record.destinationURL
         }
-        guard let url = resolvedURL else { return }
+
+        guard let url = resolvedURL else {
+            let reason = bookmarkFailureReason ?? "File location permission could not be resolved."
+            return .failure(
+                DownloadActionError(
+                    downloadID: id,
+                    message: "Cannot open \"\(record.filename)\": \(reason)"
+                )
+            )
+        }
 
         let didStartAccessing = url.startAccessingSecurityScopedResource()
+        if resolvedFromBookmark && !didStartAccessing && !runtime.isRunningTests {
+            return .failure(
+                DownloadActionError(
+                    downloadID: id,
+                    message: "macOS denied sandbox access to \"\(record.filename)\"."
+                )
+            )
+        }
         defer {
             if didStartAccessing {
                 url.stopAccessingSecurityScopedResource()
@@ -605,8 +743,26 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
         }
 
         guard FileManager.default.fileExists(atPath: url.path) else {
-            return
+            return .failure(
+                DownloadActionError(
+                    downloadID: id,
+                    message: "\"\(record.filename)\" could not be found. It may have been moved or deleted."
+                )
+            )
         }
-        action(url)
+
+        // A27: Refresh stale security-scoped bookmark while access is active (normal downloads only).
+        if bookmarkIsStale && !record.isPrivate {
+            if let refreshed = try? url.bookmarkData(
+                options: .withSecurityScope,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            ) {
+                downloads[index].destinationBookmark = refreshed
+                persistIfNormal(downloads[index])
+            }
+        }
+
+        return action(url, record.filename)
     }
 }

@@ -74,6 +74,21 @@ public struct RuntimeEnvironment: Sendable, Equatable {
         }
     }
 
+    /// Resolves an isolated JSON preferences file strictly inside `temporaryDirectory` for hosted tests,
+    /// avoiding `UserDefaults(suiteName:)` writes into the app's sandbox `Preferences/` container.
+    /// Returns `nil` in `.standard` mode so production uses `UserDefaults.standard` inside the container.
+    public func preferencesFileURL(
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory
+    ) -> URL? {
+        switch mode {
+        case .standard:
+            return nil
+        case .hostedTest:
+            return storageDirectoryURL(temporaryDirectory: temporaryDirectory)
+                .appendingPathComponent("preferences.json", isDirectory: false)
+        }
+    }
+
     /// Resolves the storage root without creating directories or mutating state on disk.
     public func storageDirectoryURL(
         temporaryDirectory: URL = FileManager.default.temporaryDirectory,
@@ -164,6 +179,14 @@ public struct BrowserSpace: Identifiable, Sendable, Equatable, Hashable, Codable
     public static let designID = UUID(uuidString: "A1000000-0000-4000-8000-000000000002")!
     public static let readingID = UUID(uuidString: "A1000000-0000-4000-8000-000000000003")!
 
+    /// Production default Space identifiers that must NEVER be instantiated as persistent
+    /// `WKWebsiteDataStore(forIdentifier:)` during automated hosted tests (A07).
+    public static let productionSeedIDs: Set<UUID> = [
+        engineeringID,
+        designID,
+        readingID,
+    ]
+
     public static let defaultSeeds: [BrowserSpace] = [
         BrowserSpace(
             id: engineeringID,
@@ -187,6 +210,33 @@ public struct BrowserSpace: Identifiable, Sendable, Equatable, Hashable, Codable
             sortOrder: 2
         ),
     ]
+
+    /// Generates fresh disposable Space identities for isolated automated tests (never overlapping production UUIDs).
+    public static func makeDisposableTestSeeds() -> [BrowserSpace] {
+        [
+            BrowserSpace(
+                id: UUID(),
+                name: "Engineering",
+                dotColorHexDark: "#60A5FA",
+                dotColorHexLight: "#2563EB",
+                sortOrder: 0
+            ),
+            BrowserSpace(
+                id: UUID(),
+                name: "Design",
+                dotColorHexDark: "#A78BFA",
+                dotColorHexLight: "#7C3AED",
+                sortOrder: 1
+            ),
+            BrowserSpace(
+                id: UUID(),
+                name: "Reading",
+                dotColorHexDark: "#34D399",
+                dotColorHexLight: "#059669",
+                sortOrder: 2
+            ),
+        ]
+    }
 }
 
 public enum BrowsingIdentity: Sendable, Equatable, Hashable, Codable {
@@ -256,6 +306,7 @@ public enum URLRejectionReason: Sendable, Equatable {
     case credentialsNotAllowed
     case malformedURL
     case invalidCustomSearchTemplate
+    case authSecretNotPersistable
 
     public var userMessage: String {
         switch self {
@@ -267,6 +318,8 @@ public enum URLRejectionReason: Sendable, Equatable {
             return "Malformed URL. Check the address and try again."
         case .invalidCustomSearchTemplate:
             return "Invalid custom search template. Use an https:// URL containing {query}."
+        case .authSecretNotPersistable:
+            return "Blocked saving transient sign-in callback URL containing authentication secrets."
         }
     }
 }
@@ -304,6 +357,11 @@ public struct BrowserTab: Identifiable, Sendable, Equatable {
     public let identity: BrowsingIdentity
     public var pinID: UUID?
     public var isPinned: Bool
+    /// Explicit native Start Page flag — separated from `url == nil` so initially blank WebKit popups
+    /// (`window.open("", ...)`) stay live WebKit documents rather than collapsing into Start Page (A20/A42).
+    public var isStartPage: Bool
+    /// Optional opener tab identity recorded for WebKit popups so closing the popup returns focus cleanly (A42).
+    public var openerTabID: UUID?
     public var title: String
     public var url: URL?
     public var isLoading: Bool
@@ -327,6 +385,8 @@ public struct BrowserTab: Identifiable, Sendable, Equatable {
         identity: BrowsingIdentity,
         pinID: UUID? = nil,
         isPinned: Bool = false,
+        isStartPage: Bool? = nil,
+        openerTabID: UUID? = nil,
         title: String = "Start Page",
         url: URL? = nil,
         isLoading: Bool = false,
@@ -347,6 +407,8 @@ public struct BrowserTab: Identifiable, Sendable, Equatable {
         self.identity = identity
         self.pinID = identity.isPrivate ? nil : pinID
         self.isPinned = identity.isPrivate ? false : isPinned
+        self.isStartPage = isStartPage ?? (url == nil)
+        self.openerTabID = openerTabID
         self.title = title
         self.url = url
         self.isLoading = isLoading
@@ -364,11 +426,32 @@ public struct BrowserTab: Identifiable, Sendable, Equatable {
         self.lastActiveAt = lastActiveAt
     }
 
-    public var isStartPage: Bool { url == nil }
     public var isPrivate: Bool { identity.isPrivate }
+    public var isSharedPin: Bool { !isPrivate && isPinned && pinID != nil }
     public var isInsecureHTTP: Bool {
         guard let scheme = url?.scheme?.lowercased() else { return false }
         return scheme == "http"
+    }
+    /// True ONLY when an HTTPS navigation has no active error and is not presenting a failed/certificate error (A22).
+    public var isVerifiedHTTPS: Bool {
+        guard !isStartPage,
+              let scheme = url?.scheme?.lowercased(),
+              scheme == "https",
+              lastError == nil,
+              !isWebContentTerminated
+        else {
+            return false
+        }
+        return true
+    }
+    /// True when the active tab failed an HTTPS navigation or TLS certificate check (A22).
+    public var hasFailedHTTPSOrCertificateError: Bool {
+        guard let lastError else { return false }
+        if lastError.isCertificateError {
+            return true
+        }
+        let scheme = (lastError.failingURL ?? url)?.scheme?.lowercased()
+        return scheme == "https"
     }
     public var effectiveCanGoBack: Bool {
         if isStartPage { return false }
@@ -385,6 +468,7 @@ public struct ClosedTabRecord: Sendable, Equatable {
     public let url: URL?
     public let spaceID: UUID
     public let wasPinned: Bool
+    public let pinID: UUID?
     public let closedAt: Date
 
     public init(
@@ -392,12 +476,14 @@ public struct ClosedTabRecord: Sendable, Equatable {
         url: URL?,
         spaceID: UUID,
         wasPinned: Bool = false,
+        pinID: UUID? = nil,
         closedAt: Date = Date()
     ) {
         self.title = title
         self.url = url
         self.spaceID = spaceID
         self.wasPinned = wasPinned
+        self.pinID = pinID
         self.closedAt = closedAt
     }
 }
@@ -862,6 +948,7 @@ public struct SavedTabRecord: Identifiable, Sendable, Equatable, Codable {
     public let id: UUID
     public let spaceID: UUID
     public let pinID: UUID?
+    public let isPinned: Bool
     public let title: String
     /// `nil` represents the native Start Page.
     public let url: String?
@@ -872,6 +959,7 @@ public struct SavedTabRecord: Identifiable, Sendable, Equatable, Codable {
         id: UUID,
         spaceID: UUID,
         pinID: UUID? = nil,
+        isPinned: Bool? = nil,
         title: String,
         url: String?,
         sortOrder: Int,
@@ -880,6 +968,7 @@ public struct SavedTabRecord: Identifiable, Sendable, Equatable, Codable {
         self.id = id
         self.spaceID = spaceID
         self.pinID = pinID
+        self.isPinned = isPinned ?? (pinID != nil)
         self.title = title
         self.url = url
         self.sortOrder = sortOrder
@@ -923,4 +1012,148 @@ public struct DatabaseRecoveryNotice: Sendable, Equatable {
         self.reason = reason
         self.usingTemporarySession = usingTemporarySession
     }
+}
+
+public enum DatabaseFailureKind: String, Sendable, Equatable {
+    case confirmedCorruption
+    case busyOrLocked
+    case permissionOrReadOnly
+    case diskFullOrIO
+    case migrationOrSchemaFailure
+    case backupFailed
+    case unknown
+}
+
+public enum StorageAvailabilityState: Sendable, Equatable {
+    case initializing
+    case ready
+    case recovered(DatabaseRecoveryNotice)
+    case degradedTemporary(kind: DatabaseFailureKind, reason: String, canRetry: Bool)
+
+    public var isPersistent: Bool {
+        switch self {
+        case .ready:
+            return true
+        case .recovered(let notice):
+            return !notice.usingTemporarySession
+        case .initializing, .degradedTemporary:
+            return false
+        }
+    }
+
+    public var recoveryNotice: DatabaseRecoveryNotice? {
+        if case .recovered(let notice) = self {
+            return notice
+        }
+        return nil
+    }
+}
+
+public enum StorageRuntimeError: Error, Sendable, Equatable, LocalizedError {
+    case unavailable(String)
+    case rejectedByPrivacyPolicy(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unavailable(let reason):
+            return reason
+        case .rejectedByPrivacyPolicy(let reason):
+            return reason
+        }
+    }
+}
+
+public struct DataClearingScope: Sendable, Equatable {
+    public var clearHistory: Bool
+    public var clearSiteData: Bool
+    public var clearDownloads: Bool
+    public var clearBookmarksAndFavorites: Bool
+    public var clearSavedTabsAndPins: Bool
+
+    public init(
+        clearHistory: Bool = true,
+        clearSiteData: Bool = true,
+        clearDownloads: Bool = true,
+        clearBookmarksAndFavorites: Bool = false,
+        clearSavedTabsAndPins: Bool = false
+    ) {
+        self.clearHistory = clearHistory
+        self.clearSiteData = clearSiteData
+        self.clearDownloads = clearDownloads
+        self.clearBookmarksAndFavorites = clearBookmarksAndFavorites
+        self.clearSavedTabsAndPins = clearSavedTabsAndPins
+    }
+
+    public var isEmpty: Bool {
+        !clearHistory && !clearSiteData && !clearDownloads && !clearBookmarksAndFavorites && !clearSavedTabsAndPins
+    }
+
+    public var closesOpenTabs: Bool {
+        clearSiteData || clearSavedTabsAndPins
+    }
+
+    public var selectedCategoryNames: [String] {
+        var names: [String] = []
+        if clearHistory { names.append("browsing history") }
+        if clearSiteData { names.append("cookies and cached site data") }
+        if clearDownloads { names.append("download records") }
+        if clearBookmarksAndFavorites { names.append("bookmarks and Start Page favorites") }
+        if clearSavedTabsAndPins { names.append("saved tabs and shared pins") }
+        return names
+    }
+}
+
+public enum DataClearingOutcome: String, Sendable, Equatable {
+    case completeSuccess
+    case partialSuccess
+    case failed
+}
+
+public struct DataClearingResult: Sendable, Equatable {
+    public let outcome: DataClearingOutcome
+    public let clearedCategories: [String]
+    public let failedCategories: [String]
+    public let errorMessages: [String]
+
+    public init(
+        outcome: DataClearingOutcome,
+        clearedCategories: [String],
+        failedCategories: [String],
+        errorMessages: [String]
+    ) {
+        self.outcome = outcome
+        self.clearedCategories = clearedCategories
+        self.failedCategories = failedCategories
+        self.errorMessages = errorMessages
+    }
+
+    public var summaryMessage: String {
+        switch outcome {
+        case .completeSuccess:
+            if clearedCategories.isEmpty {
+                return "No data categories were selected."
+            }
+            return "Cleared \(clearedCategories.joined(separator: ", ")). Downloaded files on disk were not modified."
+        case .partialSuccess:
+            let cleared = clearedCategories.isEmpty ? "none" : clearedCategories.joined(separator: ", ")
+            let failed = failedCategories.joined(separator: ", ")
+            return "Partially cleared (\(cleared)). Failed to clear: \(failed)."
+        case .failed:
+            let failed = failedCategories.isEmpty ? "requested data" : failedCategories.joined(separator: ", ")
+            let detail = errorMessages.first.map { " (\($0))" } ?? ""
+            return "Could not clear \(failed)\(detail)."
+        }
+    }
+}
+
+public struct DownloadActionError: Error, Sendable, Equatable, LocalizedError {
+    public let downloadID: UUID
+    public let message: String
+
+    public init(downloadID: UUID, message: String) {
+        self.downloadID = downloadID
+        self.message = message
+    }
+
+    public var errorDescription: String? { message }
 }

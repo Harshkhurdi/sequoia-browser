@@ -12,6 +12,7 @@ public struct StartPageView: View {
     public let availableWidth: CGFloat
     /// Optional fixed date injected by deterministic visual snapshot tests (e.g. `17:22`).
     public let fixedClockDate: Date?
+    public let isOverlayPresented: Bool
     public let onOpenCommandBar: () -> Void
 
     @State private var inputValue: String = ""
@@ -27,12 +28,14 @@ public struct StartPageView: View {
         isDark: Bool,
         availableWidth: CGFloat = 960,
         fixedClockDate: Date? = nil,
+        isOverlayPresented: Bool = false,
         onOpenCommandBar: @escaping () -> Void
     ) {
         self.engine = engine
         self.isDark = isDark
         self.availableWidth = availableWidth
         self.fixedClockDate = fixedClockDate
+        self.isOverlayPresented = isOverlayPresented
         self.onOpenCommandBar = onOpenCommandBar
     }
 
@@ -85,9 +88,33 @@ public struct StartPageView: View {
                 .containerRelativeFrame(.vertical, alignment: .center)
             }
         }
+        .onAppear {
+            scheduleInitialSearchFocusIfEligible()
+        }
+        .onChange(of: engine.activeTabID) { _, _ in
+            // A16: Reset transient Start Page drafts and popovers across tab/identity switches.
+            inputValue = ""
+            editingSlot = nil
+            draftFavError = nil
+            scheduleInitialSearchFocusIfEligible()
+        }
+        .onChange(of: engine.activeSpaceID) { _, _ in
+            inputValue = ""
+            editingSlot = nil
+            draftFavError = nil
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(isPrivate ? "Private Start Page" : "Start Page")
         .accessibilityIdentifier("sequoia.startPage")
+    }
+
+    private func scheduleInitialSearchFocusIfEligible() {
+        guard !isOverlayPresented && engine.activeTab.isStartPage else { return }
+        DispatchQueue.main.async {
+            if !isOverlayPresented && engine.activeTab.isStartPage && !isSearchFocused {
+                isSearchFocused = true
+            }
+        }
     }
 
     // MARK: - Brand Squircle & Optional 36pt Light Clock
@@ -263,6 +290,25 @@ public struct StartPageView: View {
                 favoriteTile(slot)
             }
         }
+        .onAppear {
+            if !isOverlayPresented && engine.activeTab.isStartPage {
+                isSearchFocused = true
+            }
+        }
+        .onChange(of: engine.activeTabID) { _, _ in
+            // A16: Reset transient Start Page drafts and popovers across tab/identity switches.
+            inputValue = ""
+            editingSlot = nil
+            draftFavError = nil
+            if !isOverlayPresented && engine.activeTab.isStartPage {
+                isSearchFocused = true
+            }
+        }
+        .onChange(of: engine.activeSpaceID) { _, _ in
+            inputValue = ""
+            editingSlot = nil
+            draftFavError = nil
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Pinned favorites")
         .accessibilityIdentifier("sequoia.startPage.favoritesGrid")
@@ -341,7 +387,7 @@ public struct StartPageView: View {
             if !slot.isEmpty {
                 Divider()
                 Button("Clear Slot", role: .destructive) {
-                    engine.clearFavoriteSlot(spaceID: engine.activeSpaceID, slotIndex: slot.slotIndex)
+                    engine.clearFavoriteSlot(spaceID: slot.spaceID, slotIndex: slot.slotIndex)
                 }
             }
         }
@@ -418,7 +464,7 @@ public struct StartPageView: View {
             HStack {
                 if !slot.isEmpty {
                     Button("Clear", role: .destructive) {
-                        engine.clearFavoriteSlot(spaceID: engine.activeSpaceID, slotIndex: slot.slotIndex)
+                        engine.clearFavoriteSlot(spaceID: slot.spaceID, slotIndex: slot.slotIndex)
                         editingSlot = nil
                     }
                     .controlSize(.small)
@@ -445,7 +491,7 @@ public struct StartPageView: View {
     private func saveEditedFavorite(_ slot: FavoriteSlot) {
         let trimmedURL = draftFavURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedURL.isEmpty {
-            engine.clearFavoriteSlot(spaceID: engine.activeSpaceID, slotIndex: slot.slotIndex)
+            engine.clearFavoriteSlot(spaceID: slot.spaceID, slotIndex: slot.slotIndex)
             editingSlot = nil
             return
         }
@@ -454,7 +500,7 @@ public struct StartPageView: View {
         switch resolution {
         case .navigate(let validatedURL):
             engine.updateFavoriteSlot(
-                spaceID: engine.activeSpaceID,
+                spaceID: slot.spaceID,
                 slotIndex: slot.slotIndex,
                 title: draftFavTitle,
                 url: validatedURL.absoluteString

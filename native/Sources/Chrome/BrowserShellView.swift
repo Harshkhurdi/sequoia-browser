@@ -31,6 +31,8 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
     private let extraOverlay: () -> ExtraOverlay
 
     @State private var dismissedRecoveryBackupURL: URL?
+    @State private var dismissedPersistenceError: String?
+    @State private var isRetryingStorage = false
 
     public init(
         engine: BrowserEngine,
@@ -180,6 +182,26 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
         .animation(SequoiaMotion.commandPresent(reduceMotion: reduceMotion), value: isDownloadsPresented)
         .animation(SequoiaMotion.commandPresent(reduceMotion: reduceMotion), value: isBookmarksPresented)
         .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: engine.findState.isPresented)
+        .alert(
+            "Share Pin Across Spaces?",
+            isPresented: Binding(
+                get: { engine.pendingSharePinConfirmationTabID != nil },
+                set: { presented in
+                    if !presented {
+                        engine.cancelPendingSharePinAcrossSpaces()
+                    }
+                }
+            )
+        ) {
+            Button("Cancel", role: .cancel) {
+                engine.cancelPendingSharePinAcrossSpaces()
+            }
+            Button("Share Across Spaces") {
+                engine.confirmPendingSharePinAcrossSpaces()
+            }
+        } message: {
+            Text("Sharing this pin adds an independent shortcut across Engineering, Design, and Reading Spaces. Each Space keeps its own isolated cookies and sessions.")
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("sequoia.browserShell")
     }
@@ -206,6 +228,11 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                     isDark: isDark,
                     availableWidth: viewportWidth,
                     fixedClockDate: fixedClockDate,
+                    isOverlayPresented: isCommandPalettePresented
+                        || isSettingsPresented
+                        || isDownloadsPresented
+                        || isBookmarksPresented
+                        || engine.findState.isPresented,
                     onOpenCommandBar: {
                         commandPaletteOpensInNewTab = false
                         isCommandPalettePresented = true
@@ -278,19 +305,68 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
     @ViewBuilder
     private var statusBannersOverlay: some View {
         VStack(spacing: 6) {
-            if let recovery = engine.databaseRecoveryNotice,
-               dismissedRecoveryBackupURL != recovery.corruptBackupURL
-            {
+            switch engine.storageAvailabilityState {
+            case .degradedTemporary(let kind, let reason, let canRetry):
                 statusBanner(
                     icon: "externaldrive.badge.exclamationmark",
+                    iconColor: Color(hex: isDark ? "#F87171" : "#DC2626"),
+                    message: "Temporary Session Mode (\(storageFailureLabel(kind))): bookmarks, history, favorites, and open tabs are not being saved to disk. \(reason)",
+                    actionTitle: canRetry ? (isRetryingStorage ? "Retrying…" : "Retry Storage") : "OK",
+                    isProminent: canRetry
+                ) {
+                    guard canRetry, !isRetryingStorage else { return }
+                    isRetryingStorage = true
+                    Task { @MainActor in
+                        await engine.retryStorageInitialization()
+                        isRetryingStorage = false
+                    }
+                }
+                .accessibilityIdentifier("sequoia.banner.storageDegraded")
+
+            case .recovered(let recovery):
+                if dismissedRecoveryBackupURL != recovery.corruptBackupURL {
+                    statusBanner(
+                        icon: "externaldrive.badge.exclamationmark",
+                        iconColor: Color(hex: isDark ? "#FB923C" : "#EA580C"),
+                        message: "Database recovery active: previous file preserved at \(recovery.corruptBackupURL.lastPathComponent).",
+                        actionTitle: "Dismiss",
+                        isProminent: false
+                    ) {
+                        dismissedRecoveryBackupURL = recovery.corruptBackupURL
+                    }
+                    .accessibilityIdentifier("sequoia.banner.databaseRecovery")
+                }
+
+            case .initializing, .ready:
+                if let recovery = engine.databaseRecoveryNotice,
+                   dismissedRecoveryBackupURL != recovery.corruptBackupURL
+                {
+                    statusBanner(
+                        icon: "externaldrive.badge.exclamationmark",
+                        iconColor: Color(hex: isDark ? "#FB923C" : "#EA580C"),
+                        message: "Database recovery active: previous file preserved at \(recovery.corruptBackupURL.lastPathComponent).",
+                        actionTitle: "Dismiss",
+                        isProminent: false
+                    ) {
+                        dismissedRecoveryBackupURL = recovery.corruptBackupURL
+                    }
+                    .accessibilityIdentifier("sequoia.banner.databaseRecovery")
+                }
+            }
+
+            if let persistenceError = engine.lastPersistenceError,
+               dismissedPersistenceError != persistenceError
+            {
+                statusBanner(
+                    icon: "exclamationmark.triangle.fill",
                     iconColor: Color(hex: isDark ? "#FB923C" : "#EA580C"),
-                    message: "Database recovery active: previous file preserved at \(recovery.corruptBackupURL.lastPathComponent).",
+                    message: "Local save issue: \(persistenceError)",
                     actionTitle: "Dismiss",
                     isProminent: false
                 ) {
-                    dismissedRecoveryBackupURL = recovery.corruptBackupURL
+                    dismissedPersistenceError = persistenceError
                 }
-                .accessibilityIdentifier("sequoia.banner.databaseRecovery")
+                .accessibilityIdentifier("sequoia.banner.persistenceError")
             }
 
             if let rejection = engine.lastRejectionNotice {
@@ -401,6 +477,18 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
         .shadow(color: Color.black.opacity(isDark ? 0.35 : 0.12), radius: 10, y: 4)
     }
 
+    private func storageFailureLabel(_ kind: DatabaseFailureKind) -> String {
+        switch kind {
+        case .confirmedCorruption: return "Database Corrupted"
+        case .busyOrLocked: return "Database Locked"
+        case .permissionOrReadOnly: return "Read-Only Storage"
+        case .diskFullOrIO: return "Disk / I/O Error"
+        case .migrationOrSchemaFailure: return "Schema Error"
+        case .backupFailed: return "Backup Failed"
+        case .unknown: return "Storage Unavailable"
+        }
+    }
+
     // MARK: - Actions
 
     private func handleNewTabAction() {
@@ -410,6 +498,8 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
         case .commandBar:
             commandPaletteOpensInNewTab = true
             isSettingsPresented = false
+            isDownloadsPresented = false
+            isBookmarksPresented = false
             isCommandPalettePresented = true
         }
     }

@@ -19,6 +19,36 @@ private struct RecordedDownloadChoice: Sendable, Equatable {
     let returnedURL: URL?
 }
 
+private actor FailingClearStorage: BrowserStorageManaging {
+    var recoveryNotice: DatabaseRecoveryNotice? { nil }
+    var availabilityState: StorageAvailabilityState { .ready }
+
+    func loadSessionSnapshot() async throws -> SessionSnapshot? { nil }
+    func saveSessionSnapshot(_ snapshot: SessionSnapshot) async throws {}
+    func recordHistoryVisit(spaceID: UUID, url: String, title: String, visitedAt: Date) async throws {}
+    func updateHistoryTitle(spaceID: UUID, url: String, title: String) async throws {}
+    func listRecentHistory(spaceID: UUID, limit: Int) async throws -> [HistoryRecord] { [] }
+    func searchHistory(spaceID: UUID, query: String, limit: Int) async throws -> [HistoryRecord] { [] }
+    func upsertBookmark(_ bookmark: BookmarkRecord) async throws -> BookmarkRecord { bookmark }
+    func deleteBookmark(id: Int64, spaceID: UUID) async throws {}
+    func deleteBookmarkByURL(spaceID: UUID, url: String) async throws {}
+    func listBookmarks(spaceID: UUID) async throws -> [BookmarkRecord] { [] }
+    func listStartFavorites(spaceID: UUID) async throws -> [BookmarkRecord] { [] }
+    func saveStartFavorites(spaceID: UUID, slots: [FavoriteSlot]) async throws {}
+    func searchBookmarks(spaceID: UUID, query: String, limit: Int) async throws -> [BookmarkRecord] { [] }
+    func upsertDownload(_ download: DownloadRecord) async throws {}
+    func listDownloads(spaceID: UUID) async throws -> [DownloadRecord] { [] }
+    func deleteDownload(id: UUID) async throws {}
+
+    func clearSpaceData(spaceID: UUID, scope: DataClearingScope) async throws {
+        throw StorageRuntimeError.unavailable("Simulated SQLite clearSpaceData failure")
+    }
+
+    func clearAllNormalData(scope: DataClearingScope) async throws {
+        throw StorageRuntimeError.unavailable("Simulated SQLite clearAllNormalData failure")
+    }
+}
+
 private final class TestDownloadDestinationChooser: DownloadDestinationChoosing, Sendable {
     private let directory: URL
     private let state: OSAllocatedUnfairLock<State>
@@ -95,7 +125,10 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
     override func tearDown() async throws {
         containerView?.detachIfCurrentlyHosting()
 
-        for engine in activeEngines {
+        let enginesToTeardown = activeEngines
+        activeEngines.removeAll()
+
+        for engine in enginesToTeardown {
             let openIDs = engine.tabs.map(\.id)
             for tabID in openIDs {
                 engine.registry.removeWebView(for: tabID)
@@ -104,7 +137,6 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
                 await engine.clearWebsiteData(for: .space(spaceID))
             }
         }
-        activeEngines.removeAll()
 
         testWindow?.contentView = nil
         testWindow?.close()
@@ -112,6 +144,9 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         containerView = nil
 
         await drainMainRunLoop(milliseconds: 60)
+        for engine in enginesToTeardown {
+            await engine.registry.removeAllTrackedPersistentStores()
+        }
         for spaceID in disposableSpaceIDs {
             try? await WKWebsiteDataStore.remove(forIdentifier: spaceID)
         }
@@ -145,9 +180,19 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         try FileManager.default.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
 
         let db = try BrowserDatabase(databaseURL: dbURL)
-        let suiteName = "local.sequoia.browser.tests.p3.\(UUID().uuidString)"
-        let prefs = PreferencesStore(suiteName: suiteName)
+        let testRuntime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let prefs = PreferencesStore(runtime: testRuntime)
         isolatedPrefStores.append(prefs)
+        let prefsFileURL = try XCTUnwrap(
+            prefs.fileURL,
+            "Hosted test PreferencesStore must resolve an isolated JSON file URL inside temporaryDirectory"
+        )
+        XCTAssertTrue(
+            prefsFileURL.standardizedFileURL.path.hasPrefix(
+                FileManager.default.temporaryDirectory.standardizedFileURL.path
+            ),
+            "Isolated PreferencesStore file must reside strictly inside temporaryDirectory"
+        )
         prefs.saveSettings(.default)
 
         let chooser = TestDownloadDestinationChooser(directory: downloadsDir)
@@ -291,11 +336,20 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
             )
         }
 
-        // 10. Scan PreferencesStore isolated UserDefaults suite dictionary.
-        let defaultsDomain = UserDefaults(suiteName: suiteName)?.persistentDomain(forName: suiteName) ?? [:]
-        let defaultsDescription = String(describing: defaultsDomain)
-        XCTAssertFalse(defaultsDescription.contains(canaryToken), "Canary token leaked into UserDefaults")
-        XCTAssertFalse(defaultsDescription.contains(privateStorageToken), "Private token leaked into UserDefaults")
+        // 10. Scan PreferencesStore isolated JSON file raw bytes (zero UserDefaults(suiteName:) plist leakage).
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: prefsFileURL.path),
+            "Expected isolated PreferencesStore JSON file inside temporaryDirectory"
+        )
+        let prefsRawData = try Data(contentsOf: prefsFileURL)
+        XCTAssertNil(
+            prefsRawData.range(of: Data(canaryToken.utf8)),
+            "Canary token leaked into isolated preferences.json"
+        )
+        XCTAssertNil(
+            prefsRawData.range(of: Data(privateStorageToken.utf8)),
+            "Private storage token leaked into isolated preferences.json"
+        )
 
         // 11. Private -> normal isolation: normal tab on /storage still has only normalStorageToken.
         engine.selectTab(id: normalTabID)
@@ -727,6 +781,526 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
             print("[PERF] 30-tab lifetime cleanup: 0/30 leaked")
         }
         XCTAssertEqual(leakedCount, 0, "Expected 0/30 leaked WKWebView instances after closing all tabs")
+    }
+
+    // MARK: - Test 7: Hosted Test Isolation Audit (A07 & A31)
+
+    func testHostedTestExecutionLeavesProductionSpaceIdentifiersAndPreferencesUntouched() async throws {
+        let detectedRuntime = RuntimeEnvironment.detect()
+        XCTAssertTrue(detectedRuntime.isRunningTests, "XCTest host must be detected as hostedTest runtime")
+
+        // 1. PreferencesStore(runtime: .detect()) must persist solely inside temporaryDirectory
+        //    without ever mutating UserDefaults.standard.
+        let standardBefore = UserDefaults.standard.data(forKey: PreferencesStore.settingsKey)
+        let prefs = PreferencesStore(runtime: detectedRuntime)
+        isolatedPrefStores.append(prefs)
+
+        XCTAssertTrue(prefs.isIsolated, "Hosted test PreferencesStore must be file-isolated")
+        let prefsFileURL = try XCTUnwrap(
+            prefs.fileURL,
+            "Hosted test PreferencesStore must resolve an isolated fileURL"
+        )
+        let tempRoot = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        XCTAssertTrue(
+            prefsFileURL.standardizedFileURL.path.hasPrefix(tempRoot),
+            "Hosted test preferences file must reside strictly inside temporaryDirectory"
+        )
+
+        let customSettings = BrowserSettings(
+            theme: .light,
+            tabArchitecture: .classicTop,
+            paletteID: .emerald
+        )
+        prefs.saveSettings(customSettings)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: prefsFileURL.path))
+        XCTAssertEqual(prefs.loadSettings(), customSettings)
+
+        let standardAfter = UserDefaults.standard.data(forKey: PreferencesStore.settingsKey)
+        XCTAssertEqual(
+            standardAfter,
+            standardBefore,
+            "Hosted test PreferencesStore writes must never mutate UserDefaults.standard"
+        )
+
+        prefs.removeIsolatedSuite()
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: prefsFileURL.path),
+            "removeIsolatedSuite() must delete the temporary JSON preferences file"
+        )
+
+        // 2. BrowserEngine(runtime: .detect()) must use only non-production disposable Space UUIDs,
+        //    track persistent WKWebsiteDataStore identifiers accurately, and clean them up cleanly.
+        let engine = BrowserEngine(runtime: detectedRuntime)
+        activeEngines.append(engine)
+
+        let engineSpaceIDs = Set(engine.spaces.map(\.id))
+        XCTAssertFalse(engineSpaceIDs.isEmpty)
+        XCTAssertTrue(
+            BrowserSpace.productionSeedIDs.isDisjoint(with: engineSpaceIDs),
+            "Hosted test BrowserEngine must never use production Space seed UUIDs"
+        )
+
+        let activeSpaceID = engine.activeSpaceID
+        disposableSpaceIDs.append(activeSpaceID)
+        XCTAssertFalse(BrowserSpace.productionSeedIDs.contains(activeSpaceID))
+
+        engine.navigate(input: fixtures.originA.url(for: "/page-a").absoluteString)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/page-a")
+
+        let trackedBeforeCleanup = engine.registry.trackedPersistentStoreIdentifiers
+        XCTAssertTrue(
+            trackedBeforeCleanup.contains(activeSpaceID),
+            "Registry must track disposable persistent store identifier created during navigation"
+        )
+        XCTAssertTrue(
+            BrowserSpace.productionSeedIDs.isDisjoint(with: trackedBeforeCleanup),
+            "Tracked persistent store identifiers must never include production Space UUIDs"
+        )
+
+        // Detach WebViews, drain run loop, and verify centralized tracked store cleanup.
+        containerView?.detachIfCurrentlyHosting()
+        for tab in engine.tabs {
+            engine.registry.removeWebView(for: tab.id)
+        }
+        await drainMainRunLoop(milliseconds: 50)
+        await engine.registry.removeAllTrackedPersistentStores()
+
+        let trackedAfterCleanup = engine.registry.trackedPersistentStoreIdentifiers
+        XCTAssertTrue(
+            trackedAfterCleanup.isEmpty,
+            "removeAllTrackedPersistentStores() must clear all tracked persistent store identifiers"
+        )
+    }
+
+    // MARK: - Test 8: Safe Default vs Full-Scope Data Clearing (A05)
+
+    func testDataClearingSafeDefaultPreservesBookmarksFavoritesTabsAndExplicitFullScopeClearsAll() async throws {
+        let tempRoot = try makeTempDirectory(prefix: "p3-clear-scope")
+        let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
+        let downloadsDir = tempRoot.appendingPathComponent("downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
+
+        let db = try BrowserDatabase(databaseURL: dbURL)
+        let chooser = TestDownloadDestinationChooser(directory: downloadsDir)
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaceID = spaces[0].id
+        let engine = makeDisposableEngine(
+            spaces: spaces,
+            activeSpaceID: spaceID,
+            storage: db,
+            destinationChooser: chooser
+        )
+        await engine.persistSessionNow()
+
+        // Seed site data + history + bookmark + favorite + saved tab + completed download.
+        let storageURL = fixtures.originA.url(for: "/storage")
+        let pageAURL = fixtures.originA.url(for: "/page-a")
+        let favURL = fixtures.originB.url(for: "/page-b")
+
+        engine.navigate(input: storageURL.absoluteString)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/storage")
+        let storageWebView = try XCTUnwrap(engine.activeWebView)
+        _ = try await callStorageFunction("writeAll", argument: "clear-scope-token", in: storageWebView)
+
+        _ = engine.openNewTab(in: .space(spaceID), url: pageAURL, activate: true)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/page-a")
+        engine.toggleBookmarkForCurrentTab()
+        engine.updateFavoriteSlot(spaceID: spaceID, slotIndex: 0, title: "Preserved Favorite", url: favURL.absoluteString)
+        engine.togglePin()
+
+        // Complete a normal download record.
+        let dlTab = engine.openNewTab(in: .space(spaceID), url: nil, activate: true)
+        engine.navigate(input: fixtures.originA.url(for: "/download/sample.txt").absoluteString)
+        attachActiveWebView(from: engine)
+        try await waitUntil(timeout: 10.0, description: "normal download completes") {
+            engine.downloadManager.downloads.contains(where: { !$0.isPrivate && $0.state == .completed })
+        }
+        engine.closeTab(id: dlTab.id)
+        await engine.flushPendingPersistenceWrites()
+        await engine.persistSessionNow()
+
+        // 1. Safe default clearAllBrowsingData(): clears history, site data, downloads; PRESERVES bookmarks, favorites, saved tabs.
+        let safeResult = await engine.clearAllBrowsingData()
+        XCTAssertEqual(safeResult.outcome, .completeSuccess)
+
+        let historyAfterSafe = try await db.listRecentHistory(spaceID: spaceID, limit: 20)
+        let downloadsAfterSafe = try await db.listDownloads(spaceID: spaceID)
+        let bookmarksAfterSafe = try await db.listBookmarks(spaceID: spaceID)
+        let favoritesAfterSafe = try await db.listStartFavorites(spaceID: spaceID)
+        let snapshotAfterSafe = try await db.loadSessionSnapshot()
+
+        XCTAssertTrue(historyAfterSafe.isEmpty, "Safe default must clear history")
+        XCTAssertTrue(downloadsAfterSafe.isEmpty, "Safe default must clear download records")
+        XCTAssertTrue(
+            bookmarksAfterSafe.contains(where: { $0.url == pageAURL.absoluteString }),
+            "Safe default must preserve bookmarks"
+        )
+        XCTAssertTrue(
+            favoritesAfterSafe.contains(where: { $0.url == favURL.absoluteString }),
+            "Safe default must preserve Start Page favorites"
+        )
+        XCTAssertFalse(
+            (snapshotAfterSafe?.savedTabs ?? []).isEmpty,
+            "Safe default must preserve saved tabs"
+        )
+
+        // Confirm site data was actually wiped on /storage.
+        engine.navigate(input: storageURL.absoluteString)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/storage")
+        let clearedStorageWebView = try XCTUnwrap(engine.activeWebView)
+        let storageAfterSafe = try await callStorageFunction("readAll", argument: nil, in: clearedStorageWebView)
+        XCTAssertNil(storageAfterSafe["cookie"] as? String)
+        XCTAssertNil(storageAfterSafe["localStorage"] as? String)
+        XCTAssertNil(storageAfterSafe["indexedDB"] as? String)
+
+        // 2. Explicit full 5-category scope clears bookmarks, favorites, saved tabs & pins as well.
+        let fullScope = DataClearingScope(
+            clearHistory: true,
+            clearSiteData: true,
+            clearDownloads: true,
+            clearBookmarksAndFavorites: true,
+            clearSavedTabsAndPins: true
+        )
+        let fullResult = await engine.clearAllBrowsingData(scope: fullScope)
+        XCTAssertEqual(fullResult.outcome, .completeSuccess)
+
+        let bookmarksAfterFull = try await db.listBookmarks(spaceID: spaceID)
+        let favoritesAfterFull = try await db.listStartFavorites(spaceID: spaceID)
+        let historyAfterFull = try await db.listRecentHistory(spaceID: spaceID, limit: 20)
+        let downloadsAfterFull = try await db.listDownloads(spaceID: spaceID)
+        XCTAssertTrue(bookmarksAfterFull.isEmpty)
+        XCTAssertTrue(favoritesAfterFull.isEmpty)
+        XCTAssertTrue(historyAfterFull.isEmpty)
+        XCTAssertTrue(downloadsAfterFull.isEmpty)
+        XCTAssertTrue(engine.globalPins.isEmpty)
+    }
+
+    // MARK: - Test 9: Data Clearing Failure Surfaces Partial / Failed Outcome (A04)
+
+    func testDataClearingStorageFailureSurfacesPartialOrFailedOutcome() async throws {
+        let failingStorage = FailingClearStorage()
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engine = makeDisposableEngine(
+            spaces: spaces,
+            activeSpaceID: spaces[0].id,
+            storage: failingStorage
+        )
+
+        // Partial failure: DB clearing fails while WebKit site data clearing succeeds -> .partialSuccess.
+        let mixedResult = await engine.clearCurrentSpaceData(
+            scope: DataClearingScope(
+                clearHistory: true,
+                clearSiteData: true,
+                clearDownloads: true,
+                clearBookmarksAndFavorites: false,
+                clearSavedTabsAndPins: false
+            )
+        )
+        XCTAssertEqual(mixedResult.outcome, .partialSuccess)
+        XCTAssertNotEqual(mixedResult.outcome, .completeSuccess)
+        XCTAssertFalse(mixedResult.failedCategories.isEmpty)
+        XCTAssertFalse(mixedResult.errorMessages.isEmpty)
+
+        // Total failure: only DB categories selected and DB throws -> .failed.
+        let dbOnlyResult = await engine.clearCurrentSpaceData(
+            scope: DataClearingScope(
+                clearHistory: true,
+                clearSiteData: false,
+                clearDownloads: false,
+                clearBookmarksAndFavorites: false,
+                clearSavedTabsAndPins: false
+            )
+        )
+        XCTAssertEqual(dbOnlyResult.outcome, .failed)
+        XCTAssertNotEqual(dbOnlyResult.outcome, .completeSuccess)
+        XCTAssertFalse(dbOnlyResult.failedCategories.isEmpty)
+    }
+
+    // MARK: - Test 10: Single Logical Visit Count & Title Settlement (A11)
+
+    func testSingleNavigationVisitCountAndTitleUpdateWithoutDoubleIncrement() async throws {
+        let tempRoot = try makeTempDirectory(prefix: "p3-a11-visit")
+        let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
+        let db = try BrowserDatabase(databaseURL: dbURL)
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaceID = spaces[0].id
+        let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: spaceID, storage: db)
+        await engine.persistSessionNow()
+
+        let pageAURL = fixtures.originA.url(for: "/page-a")
+        engine.navigate(input: pageAURL.absoluteString)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/page-a")
+        await engine.flushPendingPersistenceWrites()
+
+        let entries = try await db.listRecentHistory(spaceID: spaceID, limit: 10)
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries.first?.url, pageAURL.absoluteString)
+        XCTAssertEqual(entries.first?.title, "Fixture Page A")
+        XCTAssertEqual(
+            entries.first?.visitCount,
+            1,
+            "Single logical navigation with title update must record visitCount == 1 (no double increment)"
+        )
+    }
+
+    // MARK: - Test 11: Local Pin vs Confirmed Shared Pin Across Spaces With Isolated Stores (A12/A13/A14)
+
+    func testLocalPinVsConfirmedSharedPinAcrossSpacesWithIsolatedStores() async throws {
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engID = spaces[0].id
+        let designID = spaces[1].id
+        let readingID = spaces[2].id
+        let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: engID)
+
+        let storageURL = fixtures.originA.url(for: "/storage")
+        engine.navigate(input: storageURL.absoluteString)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/storage")
+
+        // 1. Local pin only affects Engineering (A12).
+        let localTabID = engine.activeTabID
+        engine.togglePin(tabID: localTabID)
+        let pinnedTab = try XCTUnwrap(engine.tabStore.tab(withID: localTabID))
+        XCTAssertTrue(pinnedTab.isPinned)
+        XCTAssertFalse(pinnedTab.isSharedPin)
+        XCTAssertNil(pinnedTab.pinID)
+        XCTAssertTrue(engine.globalPins.isEmpty)
+        XCTAssertTrue(engine.tabStore.tabs(inSpace: designID).allSatisfy { $0.url != storageURL })
+
+        // 2. Closing & reopening a local pin preserves pinned status (A14).
+        engine.closeTab(id: localTabID)
+        let reopened = try XCTUnwrap(engine.reopenClosedTab())
+        XCTAssertTrue(reopened.isPinned, "Reopened local pin must remain pinned")
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/storage")
+
+        // 3. Shared pin requires explicit confirmation and materializes across all 3 Spaces with isolated stores (A13).
+        engine.requestSharePinAcrossSpaces(tabID: reopened.id)
+        XCTAssertEqual(engine.pendingSharePinConfirmationTabID, reopened.id)
+        XCTAssertTrue(engine.globalPins.isEmpty, "Pin must not become shared prior to confirmation")
+
+        engine.confirmPendingSharePinAcrossSpaces()
+        XCTAssertNil(engine.pendingSharePinConfirmationTabID)
+        XCTAssertEqual(engine.globalPins.count, 1)
+
+        let sharedPinID = try XCTUnwrap(engine.globalPins.first?.id)
+        let engPinTab = try XCTUnwrap(engine.tabStore.tabs(inSpace: engID).first(where: { $0.pinID == sharedPinID }))
+        let designPinTab = try XCTUnwrap(engine.tabStore.tabs(inSpace: designID).first(where: { $0.pinID == sharedPinID }))
+        let readingPinTab = try XCTUnwrap(engine.tabStore.tabs(inSpace: readingID).first(where: { $0.pinID == sharedPinID }))
+        XCTAssertTrue(engPinTab.isPinned && designPinTab.isPinned && readingPinTab.isPinned)
+
+        // Write secret in Engineering shared pin and verify Design shared pin has zero leakage.
+        engine.selectTab(id: engPinTab.id)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/storage")
+        let engWebView = try XCTUnwrap(engine.activeWebView)
+        _ = try await callStorageFunction("writeAll", argument: "eng-shared-pin-secret", in: engWebView)
+
+        engine.selectSpace(id: designID)
+        engine.selectTab(id: designPinTab.id)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/storage")
+        let designWebView = try XCTUnwrap(engine.activeWebView)
+        XCTAssertTrue(engWebView.configuration.websiteDataStore !== designWebView.configuration.websiteDataStore)
+
+        let designRead = try await callStorageFunction("readAll", argument: nil, in: designWebView)
+        XCTAssertNil(designRead["cookie"] as? String)
+        XCTAssertNil(designRead["localStorage"] as? String)
+        XCTAssertNil(designRead["indexedDB"] as? String)
+    }
+
+    // MARK: - Test 12: Keyboard Tab Switching, Start Page Back/Forward & Idempotent Bootstrap (A15/A21)
+
+    func testKeyboardTabSwitchingStartPageHistoryPersistenceAndIdempotentBootstrap() async throws {
+        let tempRoot = try makeTempDirectory(prefix: "p3-a15-a21")
+        let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
+        let db = try BrowserDatabase(databaseURL: dbURL)
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaceID = spaces[0].id
+        let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: spaceID, storage: db)
+
+        await engine.bootstrapStorageAndRestoreSession()
+        await engine.persistSessionNow()
+
+        let tab1ID = engine.activeTabID
+        engine.navigate(input: fixtures.originA.url(for: "/page-a").absoluteString)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/page-a")
+
+        let tab2 = engine.openNewTab(in: .space(spaceID), url: fixtures.originA.url(for: "/page-b"), activate: true)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/page-b")
+
+        // Keyboard tab switching (Cmd+1, Cmd+9, next, previous).
+        engine.selectTabAtNumberKey(1)
+        XCTAssertEqual(engine.activeTabID, tab1ID)
+        engine.selectTabAtNumberKey(9)
+        XCTAssertEqual(engine.activeTabID, tab2.id)
+        engine.selectNextTab()
+        XCTAssertEqual(engine.activeTabID, tab1ID)
+        engine.selectPreviousTab()
+        XCTAssertEqual(engine.activeTabID, tab2.id)
+        engine.selectTab(id: tab1ID)
+
+        // Start Page back/forward boundary round-trip.
+        engine.goBack()
+        XCTAssertTrue(engine.activeTab.isStartPage)
+        XCTAssertNil(engine.activeTab.url)
+        engine.goForward()
+        XCTAssertFalse(engine.activeTab.isStartPage)
+        XCTAssertEqual(engine.activeTab.url?.path, "/page-a")
+
+        // Calling bootstrapStorageAndRestoreSession() a second time MUST NOT wipe active live tabs (A21).
+        let liveWebViewBefore = try XCTUnwrap(engine.activeWebView)
+        let liveCountBefore = engine.registry.liveWebViewCount
+        await engine.bootstrapStorageAndRestoreSession()
+        XCTAssertEqual(engine.tabStore.tabs(inSpace: spaceID).count, 2)
+        XCTAssertEqual(engine.activeTabID, tab1ID)
+        XCTAssertTrue(engine.activeWebView === liveWebViewBefore)
+        XCTAssertEqual(engine.registry.liveWebViewCount, liveCountBefore)
+    }
+
+    // MARK: - Test 13: Private Session Reachability After Space Switch & Explicit Close Teardown (A09)
+
+    func testPrivateSessionReachabilityAfterSpaceSwitchAndExplicitCloseDestroysStore() async throws {
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let normalSpaceID = spaces[0].id
+        let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: normalSpaceID)
+        let storageURL = fixtures.originA.url(for: "/storage")
+
+        let privTab = engine.openNewPrivateTab(url: storageURL)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/storage")
+        let privWebView = try XCTUnwrap(engine.activeWebView)
+        _ = try await callStorageFunction("writeAll", argument: "a09-private-secret", in: privWebView)
+
+        // Switch away to normal Space; private session remains reachable.
+        engine.selectSpace(id: normalSpaceID)
+        XCTAssertFalse(engine.activeTab.isPrivate)
+        XCTAssertTrue(engine.tabStore.hasActivePrivateSession)
+
+        // Switch back into active private session and verify live state survived.
+        let returnedPriv = engine.switchToActivePrivateSession()
+        XCTAssertEqual(returnedPriv?.id, privTab.id)
+        XCTAssertTrue(engine.activeTab.isPrivate)
+        let readWhileAlive = try await callStorageFunction("readAll", argument: nil, in: privWebView)
+        XCTAssertEqual(readWhileAlive["cookie"] as? String, "a09-private-secret")
+
+        // Explicitly close active private session -> destroys non-persistent store.
+        engine.closeActivePrivateSession()
+        await drainMainRunLoop(milliseconds: 200)
+        XCTAssertFalse(engine.tabStore.hasActivePrivateSession)
+        XCTAssertFalse(engine.activeTab.isPrivate)
+
+        // Brand-new private session must start completely empty.
+        _ = engine.openNewPrivateTab(url: storageURL)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/storage")
+        let freshPrivWebView = try XCTUnwrap(engine.activeWebView)
+        let freshRead = try await callStorageFunction("readAll", argument: nil, in: freshPrivWebView)
+        XCTAssertNil(freshRead["cookie"] as? String)
+        XCTAssertNil(freshRead["localStorage"] as? String)
+        XCTAssertNil(freshRead["indexedDB"] as? String)
+    }
+
+    // MARK: - Test 14: Interrupted Download Reconciliation, Missing File Error & Security-Scoped Bookmark (A25/A27)
+
+    func testInterruptedDownloadReconciledMissingFileErrorAndSecurityScopedBookmarkRoundTrip() async throws {
+        let tempRoot = try makeTempDirectory(prefix: "p3-a25-a27")
+        let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
+        let downloadsDir = tempRoot.appendingPathComponent("downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
+
+        let db = try BrowserDatabase(databaseURL: dbURL)
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaceID = spaces[0].id
+        let chooser = TestDownloadDestinationChooser(directory: downloadsDir)
+        let seedEngine = makeDisposableEngine(
+            spaces: spaces,
+            activeSpaceID: spaceID,
+            storage: db,
+            destinationChooser: chooser
+        )
+        await seedEngine.persistSessionNow()
+
+        // 1. Insert a stale `.inProgress` download row simulating a previous browser quit mid-download (A25).
+        let interruptedID = UUID()
+        let interruptedRecord = DownloadRecord(
+            id: interruptedID,
+            spaceID: spaceID,
+            isPrivate: false,
+            filename: "interrupted-archive.zip",
+            sourceOrigin: "127.0.0.1",
+            totalBytes: 1024,
+            receivedBytes: 256,
+            state: .inProgress
+        )
+        try await db.upsertDownload(interruptedRecord)
+
+        // Fresh engine simulating relaunch reconciles stale `.inProgress` -> `.failed`.
+        let relaunched = makeDisposableEngine(
+            spaces: spaces,
+            activeSpaceID: spaceID,
+            storage: db,
+            destinationChooser: chooser
+        )
+        await relaunched.refreshSpaceMetadata()
+        await relaunched.downloadManager.flushPendingPersistenceWrites()
+
+        let reconciled = try XCTUnwrap(relaunched.downloads.first(where: { $0.id == interruptedID }))
+        XCTAssertEqual(reconciled.state, .failed)
+        XCTAssertEqual(reconciled.errorMessage, "Interrupted when browser closed")
+
+        let persistedAfterReconcile = try await db.listDownloads(spaceID: spaceID)
+        let persistedInterrupted = try XCTUnwrap(persistedAfterReconcile.first(where: { $0.id == interruptedID }))
+        XCTAssertEqual(persistedInterrupted.state, .failed)
+
+        // 2. Real security-scoped bookmark creation & resolution round-trip on a temp file inside sandbox (A27).
+        let sampleFile = downloadsDir.appendingPathComponent("bookmark-roundtrip.txt")
+        try Data("Sequoia bookmark roundtrip payload".utf8).write(to: sampleFile, options: .atomic)
+        let bookmarkData = try sampleFile.bookmarkData(
+            options: .withSecurityScope,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+        var isStale = false
+        let resolvedURL = try URL(
+            resolvingBookmarkData: bookmarkData,
+            options: .withSecurityScope,
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        )
+        XCTAssertEqual(resolvedURL.standardizedFileURL, sampleFile.standardizedFileURL)
+        let didAccess = resolvedURL.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess { resolvedURL.stopAccessingSecurityScopedResource() }
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: resolvedURL.path))
+
+        // 3. Complete a live download, delete the file on disk, and verify open returns DownloadActionError (A27).
+        relaunched.navigate(input: fixtures.originA.url(for: "/download/sample.txt").absoluteString)
+        attachActiveWebView(from: relaunched)
+        try await waitUntil(timeout: 10.0, description: "sample download completes") {
+            relaunched.downloads.contains(where: { $0.state == .completed })
+        }
+        let completed = try XCTUnwrap(relaunched.downloads.first(where: { $0.state == .completed }))
+        let savedPath = try XCTUnwrap(completed.destinationURL)
+        try FileManager.default.removeItem(at: savedPath)
+
+        let openResult = relaunched.openDownloadedFileExplicitly(id: completed.id)
+        switch openResult {
+        case .success:
+            XCTFail("Expected DownloadActionError when downloaded file was deleted from disk")
+        case .failure(let actionError):
+            XCTAssertEqual(actionError.downloadID, completed.id)
+            XCTAssertFalse(actionError.message.isEmpty)
+            XCTAssertEqual(relaunched.downloadManager.lastActionError, actionError)
+        }
     }
 
     // MARK: - Helpers
