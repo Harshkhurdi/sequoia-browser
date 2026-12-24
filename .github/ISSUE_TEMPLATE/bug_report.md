@@ -26,3 +26,5 @@ Describe the expected behavior and what you saw instead.
 ### Additional evidence
 
 For website issues, include a public example and whether the same action works in Safari. For a build failure, paste the first relevant error. Remove credentials, personal URLs, account data and local paths.
+
+Use synthetic examples or material you have permission to share. Link to external code, artwork or filter lists instead of uploading unverified copies.

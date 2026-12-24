@@ -11,7 +11,7 @@ The [native target](native/project.yml) uses sources and resources under `native
 | [src/App.tsx](src/App.tsx) | The prototype entry point carries the [Apache License 2.0](LICENSES/Apache-2.0.txt). Its header was present when the file first entered the project. Subsequent Sequoia edits integrated music playback, settings and tab layout switching. Preserve the file notice and include the license with redistributions of this file. |
 | [Lucide React](https://github.com/lucide-icons/lucide/tree/0.546.0) | The React components import `lucide-react`. The declared range starts at 0.546.0. See the [Lucide and Feather notices](#lucide-and-feather-notices) for the ISC and MIT terms. |
 | [Web dependencies](package.json) | React, React DOM, Tailwind CSS, Vite and other declared packages are separate from the Swift package resolution. There is no committed JavaScript lockfile. Before distributing a web build, verify the actual resolved packages, bundled code and applicable notices. A manifest entry alone does not establish inclusion. |
-| [Design assets](design-assets/) and [prototype images](src/assets/images/) | The Finder icon record below identifies the Prism Slash source. The repository does not establish a complete rights history for every wallpaper, album image or screenshot. Verify underlying artwork and brand permissions before reuse. |
+| [Design assets](design-assets/) and [prototype images](src/assets/images/) | See the [artwork inventory](ARTWORK.md) for the owner’s statement, Google AI metadata, verified image matches, logo sources, UI previews and outstanding checks. |
 
 ## Native components and development tools
 
@@ -49,6 +49,18 @@ Use this list to start the [reuse evaluation](AGENTS.md#reuse-before-implementat
 - [Crest](https://github.com/crest-browser/Crest) is useful for Spaces and session behavior. Its WebKit configuration also embeds a .NET core. Inspect MPL 2.0 obligations before any file reuse. Avoid adding another runtime or Chromium for these features.
 - [DuckDuckGo Apple Browsers](https://github.com/duckduckgo/apple-browsers) provides examples of WebKit integration, permissions and privacy tests. Review individual Apache 2.0 sources. Exclude the private Duck Sans dependency, proprietary assets, production services and team signing configuration.
 
+## Filter candidates
+
+Evaluation only. This inventory grants no permission to import lists. Follow [the filter checks](AGENTS.md#ad-blocking-and-tracking-protection) for every revision.
+
+| Candidate | Evidence and decision still required |
+| --- | --- |
+| EasyList and EasyPrivacy | The [upstream policy](https://easylist.to/pages/licence.html) offers GPL version 3 or later **or** CC BY-SA 3.0 Unported or later by default, subject to exceptions. Upstream identifies “The EasyList authors (https://easylist.to/)” for attribution. Check the selected files, all includes and any external subscriptions separately. Document the chosen route, modifications, notices and downstream obligations before use. |
+| AdGuard SafariConverterLib v4.3.4 | The [tagged license](https://github.com/AdguardTeam/SafariConverterLib/blob/v4.3.4/LICENSE) is GPLv3. Review the [dependencies](https://github.com/AdguardTeam/SafariConverterLib/blob/v4.3.4/Package.swift) at their resolved revisions. Evaluate offline use separately from embedding or distributing the tool. |
+| Converted WebKit rules | Review the content of the result under the input terms and [GPLv3 section 2](https://opensource.org/license/gpl-3-0) where relevant. Inspect any copied converter material. Document the basis for redistribution of the actual output. No list or output license has been selected here. |
+
+For each batch record the input URLs, revisions, SHA-256 values, exceptions, license choices, transformation steps, output paths and hashes, notices, source availability, tests, reviewer, date and rollback in the adoption records or a linked manifest.
+
 ## Adoption records
 
 The [Swift package lockfile](native/SequoiaBrowser.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved) pins GRDB.swift as the sole external Swift package. Its MIT notice appears below. Include that notice with any distributed app that incorporates GRDB. Add a record for each adopted tool, package, copied module, test fixture, asset or data set when it enters the project.
@@ -63,9 +75,9 @@ The [Swift package lockfile](native/SequoiaBrowser.xcodeproj/project.xcworkspace
 
 ### Phase 0 · Finder App Icon Provenance
 
-- **Identity:** Phase 0; Finder/Dock application icon `native/Resources/AppIcon.icns`; generated locally from repository-owned artwork `design-assets/logo-prism-slash.png` (`1024×1024` RGBA PNG) using Apple system tools `sips` and `iconutil`; owner: Lead.
+- **Identity:** Phase 0; Finder/Dock application icon `native/Resources/AppIcon.icns`; generated locally from the project image `design-assets/logo-prism-slash.png` (`1024×1024` RGBA PNG) using Apple system tools `sips` and `iconutil`; owner: Lead.
 - **Scope:** App bundle resource (`SequoiaBrowser.app/Contents/Resources/AppIcon.icns`, referenced by `CFBundleIconFile = AppIcon`).
-- **Rights:** Original project artwork checked into `design-assets/`; no third-party icon pack or `resvg` dependency required.
+- **Rights:** The owner confirms a project design. The [artwork inventory](ARTWORK.md) documents the source match and limits of this review. The icon build uses no third-party icon pack or `resvg` dependency.
 - **Intentional mark comparison (`16pt`, `52pt`, `512pt`):** `design-assets/logo-prism-slash.svg` (`M44 26L76 26L56 76L24 76Z` + `M59 42L82 42L68 76L45 76Z`, rim stops `0.28/0.04/0.24`) is slightly more inset than the in-app `BrandLogo.tsx` mark (`M44 24L77 24L56 76L23 76Z` + `M59 41L83 41L69 76L45 76Z`, rim stops `0.32/0.06/0.28`) to maintain optical balance inside the macOS Finder squircle at 512pt while keeping 16pt/52pt in-app legibility sharp.
 
 ### Phase 3 · GRDB.swift (Runtime Persistence & SQLite FTS5)

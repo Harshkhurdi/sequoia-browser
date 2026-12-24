@@ -38,3 +38,5 @@ Open a pull request describing the user-visible result, the approach and the evi
 Contribute only work you have the right to share. The default for original contributions is [MIT](LICENSE). Preserve file-specific licenses, including [Apache 2.0](LICENSES/Apache-2.0.txt) for the read-only prototype’s [src/App.tsx](src/App.tsx).
 
 For any third-party material, record the upstream revision, affected files, terms and modifications in [third-party notices](THIRD_PARTY_NOTICES.md). Include required license texts and applicable attribution from upstream NOTICE files. Mark modified Apache-licensed files prominently. If the rights are unclear, leave the material out until verified.
+
+Apply [licensing before reuse](AGENTS.md#licensing-before-reuse) to updates, snippets, tests, generated files and data as well as new packages. For [artwork](ARTWORK.md) and [filter lists](THIRD_PARTY_NOTICES.md#filter-candidates), trace each source through to its output. Link evidence in the pull request. If permission is unclear, share a public source link and describe the question without uploading the material.
