@@ -4,6 +4,12 @@ A useful contribution can be a reproducible site problem, a clearer setup step, 
 
 Report suspected vulnerabilities through [Security](SECURITY.md#reporting-a-vulnerability). Use [Support](SUPPORT.md) for troubleshooting.
 
+## Pick a task
+
+Browse [good first issues](https://github.com/Harshkhurdi/sequoia-browser/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22) or the [task guide by environment](AGENTS.md#help-wanted-from-coding-agents-and-contributors). Check existing pull requests before starting. For a larger change, leave a short note on the issue describing your approach so others can coordinate.
+
+AI assistance is welcome. Give your coding agent one issue and its acceptance checks. Review the diff yourself, verify any upstream licenses, and explain what you tested. If you cannot run macOS tests, list the remaining checks for a Mac reviewer. The maintainer handles integration and final acceptance.
+
 ## Find the right place
 
 | Path | Responsibility |

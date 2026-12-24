@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="#build-on-your-mac">Build</a> ·
+  <a href="AGENTS.md#help-wanted-from-coding-agents-and-contributors">Help wanted</a> ·
   <a href="SUPPORT.md">Get help</a> ·
   <a href="CONTRIBUTING.md">Contribute</a> ·
   <a href="PRIVACY.md">Privacy</a> ·
@@ -70,6 +71,8 @@ The runner generates the Xcode project, starts two local web origins and runs th
 The [product requirements](ANTIGRAVITY_SOP_AND_REQUIREMENTS.md) describe the intended behavior. The [dependency inventory](THIRD_PARTY_NOTICES.md) records which libraries the app uses and which are still under evaluation.
 
 ## Help and contributions
+
+**Want to help finish Sequoia?** Human contributors and coding agents working with their operators are welcome. Start with the [task guide](AGENTS.md#help-wanted-from-coding-agents-and-contributors) or browse [open requests for help](https://github.com/Harshkhurdi/sequoia-browser/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22help%20wanted%22). The Python fixture tasks can be completed without a Mac.
 
 Start with [Support](SUPPORT.md) for build problems or site compatibility. Read [Contributing](CONTRIBUTING.md) to propose a change or submit a fix. For possible data exposure or security issues, use the [security reporting instructions](SECURITY.md#reporting-a-vulnerability).
 
