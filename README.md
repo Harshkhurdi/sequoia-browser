@@ -14,7 +14,7 @@
   <a href="SUPPORT.md">Get help</a> ·
   <a href="CONTRIBUTING.md">Contribute</a> ·
   <a href="PRIVACY.md">Privacy</a> ·
-  <a href="LICENSE">MIT License</a>
+  <a href="#license">Licensing</a>
 </p>
 
 <picture>
@@ -78,4 +78,6 @@ Start with [Support](SUPPORT.md) for build problems or site compatibility. Read 
 
 ## License
 
-[MIT](LICENSE) © 2026 Harsh Khurdi. Third-party components retain their [own licenses and notices](THIRD_PARTY_NOTICES.md).
+Sequoia’s original code and documentation are [MIT licensed](LICENSE) © 2026 Harsh Khurdi, except where a file specifies different terms. The React prototype’s [src/App.tsx](src/App.tsx) carries the [Apache License 2.0](LICENSES/Apache-2.0.txt). The native macOS target excludes the React prototype.
+
+See [third-party notices](THIRD_PARTY_NOTICES.md) for GRDB, prototype icons, artwork and other components that retain their own terms.

@@ -1,6 +1,17 @@
 # Dependency and rights inventory
 
-Sequoia Browser's original work is available under the [MIT License](LICENSE). Dependencies, platform frameworks and third-party assets retain their own terms. This inventory separates the components in the native app from development tools and candidates evaluated for future work.
+The [MIT License](LICENSE) applies to Sequoia’s original code and documentation except where a file specifies different terms. Dependencies, platform frameworks and third-party assets retain their own terms.
+
+## React prototype and artwork
+
+The [native target](native/project.yml) uses sources and resources under `native/`. The [web prototype](package.json) has a separate dependency graph.
+
+| Material | Provenance and terms |
+| --- | --- |
+| [src/App.tsx](src/App.tsx) | The prototype entry point carries the [Apache License 2.0](LICENSES/Apache-2.0.txt). Its header was present when the file first entered the project. Subsequent Sequoia edits integrated music playback, settings and tab layout switching. Preserve the file notice and include the license with redistributions of this file. |
+| [Lucide React](https://github.com/lucide-icons/lucide/tree/0.546.0) | The React components import `lucide-react`. The declared range starts at 0.546.0. See the [Lucide and Feather notices](#lucide-and-feather-notices) for the ISC and MIT terms. |
+| [Web dependencies](package.json) | React, React DOM, Tailwind CSS, Vite and other declared packages are separate from the Swift package resolution. There is no committed JavaScript lockfile. Before distributing a web build, verify the actual resolved packages, bundled code and applicable notices. A manifest entry alone does not establish inclusion. |
+| [Design assets](design-assets/) and [prototype images](src/assets/images/) | The Finder icon record below identifies the Prism Slash source. The repository does not establish a complete rights history for every wallpaper, album image or screenshot. Verify underlying artwork and brand permissions before reuse. |
 
 ## Native components and development tools
 
@@ -40,7 +51,7 @@ Use this list to start the [reuse evaluation](AGENTS.md#reuse-before-implementat
 
 ## Adoption records
 
-No native runtime third-party Swift package is integrated in Phase 0 (GRDB is deferred to Phase 3). The lead adds one record here for each adopted tool, package, copied module, test fixture, asset, or data set in the same change as adoption. Keep the installed inventory distinct from this shortlist.
+The [Swift package lockfile](native/SequoiaBrowser.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved) pins GRDB.swift as the sole external Swift package. Its MIT notice appears below. Include that notice with any distributed app that incorporates GRDB. Add a record for each adopted tool, package, copied module, test fixture, asset or data set when it enters the project.
 
 ### Phase 0 · XcodeGen (Build Tool Only)
 
@@ -74,6 +85,21 @@ The following shortlist and browser-compatibility candidates were evaluated on t
 - **Visual snapshot testing (`pointfreeco/swift-snapshot-testing`):** Audited tags up to `1.9.0` / `main` (`0c6380dd46cd45e00f2bf87cf6002f3478e84452`, MIT). **Decision:** Retain zero-dependency AppKit `NSBitmapImageRep` 2x Retina capture + verified PNG IHDR + `capture-manifest.json` harness in `SequoiaBrowserTests` so zero third-party test packages enter `Package.resolved` or the Release bundle (`TEST_ARTIFACTS_IN_APP = []`).
 - **Upstream WebKit browsers (behavioral reference only — zero source imported):** Studied `duckduckgo/apple-browsers` (`1c4aee2a5a3f`, Apache-2.0 — `WKWebViewConfigurationExtensions.swift`, `UserAgent.swift`, `PopupBlockingConfiguration.swift`), `mozilla-mobile/firefox-ios` (`26b2082df1dd`, MPL-2.0), Orion release notes & feedback `#5395`/`#7103` (proprietary behavioral reference only), `ZigaoWang/zigzag` (Apache-2.0, requires Xcode 27), and `crest-browser/Crest` (MPL-2.0, embeds .NET Core). Applied public Apple WebKit configuration patterns (`applicationNameForUserAgent`, `isElementFullscreenEnabled`, `allowsAirPlayForMediaPlayback`, blank popup lifecycle, opener focus return) directly in `Sources/WebKit/` without importing third-party branding, UI, private dependencies, or browser-spoofing code.
 
+### Browser source comparison
+
+A targeted review of [Sequoia at 0b47279](https://github.com/Harshkhurdi/sequoia-browser/tree/0b47279d44db8b5b22bb91aa41718efbe5258883/native) compared 45 native Swift source and test files with 18 selected upstream Swift files. The overlaps reviewed were WebKit delegate signatures, standard initializer boilerplate and common Swift expressions. The comparison found no distinctive copied implementation in this sample. It cannot establish the origin of every line.
+
+| Reference | Files sampled | Area |
+| --- | ---: | --- |
+| [duckduckgo/apple-browsers](https://github.com/duckduckgo/apple-browsers/tree/1c4aee2a5a3f43c643f32f83b6259f238e8a8f16) | 5 | WebKit configuration, user agent, UI delegation and popups |
+| [mozilla-mobile/firefox-ios](https://github.com/mozilla-mobile/firefox-ios/tree/26b2082df1ddcf0ac4b02ca57708baebf7b71e93) | 4 | Web view delegates, tabs and user agent |
+| [ZigaoWang/zigzag](https://github.com/ZigaoWang/zigzag/tree/edc0975662545dbd5ff1f297a8984512fbc12f51) | 5 | Tab management, sleep policy, tree storage and web view |
+| [crest-browser/Crest](https://github.com/crest-browser/Crest/tree/025bf702947968fe27d8f8a3fe2329b63ad673e5) | 4 | Spaces, session recovery, popups and website store cleanup |
+
+Orion was a behavioral reference only. The comparison did not cover its implementation.
+
+### Recording future reuse
+
 | Field | Required evidence |
 | --- | --- |
 | Identity | Phase, purpose, upstream URL, exact tag and resolved commit, affected paths and owner |
@@ -83,6 +109,52 @@ The following shortlist and browser-compatibility candidates were evaluated on t
 | Maintenance | Update source, review date, upstream changes, regression test and rollback steps |
 
 For blocking data, record the input revision, checksum, conversion command, converter revision, output checksum and license assessment. EasyList's general terms allow a choice of GPL or Creative Commons Attribution-ShareAlike subject to exceptions. Check each list and external inclusion individually. If rights or usage are unclear, keep the data out of the public repository and use the reviewed fallback. Never assume that a public repository or a high star count grants permission.
+
+## Lucide and Feather notices
+
+Reproduced from the [Lucide 0.546.0 license](https://github.com/lucide-icons/lucide/blob/0.546.0/LICENSE). Confirm the version used in any distributed web build.
+
+```text
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2023 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2025.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+---
+
+The MIT License (MIT) (for portions derived from Feather)
+
+Copyright (c) 2013-2023 Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## GRDB.swift license
 

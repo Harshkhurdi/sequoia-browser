@@ -1,6 +1,9 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * Modified by the Sequoia Browser project to integrate music playback,
+ * the settings panel, and tab layout switching. See LICENSES/Apache-2.0.txt.
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
