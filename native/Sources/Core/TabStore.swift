@@ -51,9 +51,11 @@ public final class TabStore {
         spaces: [BrowserSpace] = BrowserSpace.defaultSeeds,
         initialTabs: [BrowserTab]? = nil,
         activeSpaceID: UUID? = nil,
-        globalPins: [GlobalPin] = []
+        globalPins: [GlobalPin] = [],
+        closedTabsBySpace: [UUID: [ClosedTabRecord]] = [:]
     ) {
         let resolvedSpaces = spaces.isEmpty ? BrowserSpace.defaultSeeds : spaces
+        let validSpaceIDs = Set(resolvedSpaces.map(\.id))
         let resolvedActiveSpaceID: UUID
         if let activeSpaceID, resolvedSpaces.contains(where: { $0.id == activeSpaceID }) {
             resolvedActiveSpaceID = activeSpaceID
@@ -84,12 +86,17 @@ public final class TabStore {
             resolvedActiveTabID = fallback.id
         }
 
+        var filteredClosedTabs: [UUID: [ClosedTabRecord]] = [:]
+        for (spaceID, records) in closedTabsBySpace where validSpaceIDs.contains(spaceID) && !records.isEmpty {
+            filteredClosedTabs[spaceID] = Array(records.suffix(Self.maxClosedTabsPerSpace))
+        }
+
         self.spaces = resolvedSpaces
         self.activeSpaceID = resolvedActiveSpaceID
         self.tabs = normalizedTabs
         self.selectedTabBySpace = initialSelectedBySpace
         self.activeTabID = resolvedActiveTabID
-        self.closedTabsBySpace = [:]
+        self.closedTabsBySpace = filteredClosedTabs
         self.globalPins = globalPins
     }
 
@@ -146,6 +153,15 @@ public final class TabStore {
 
     public func closedTabs(inSpace spaceID: UUID) -> [ClosedTabRecord] {
         closedTabsBySpace[spaceID] ?? []
+    }
+
+    /// Clears the in-memory closed-tab undo stack for one Space or for all Spaces (A78).
+    public func clearClosedTabs(inSpace spaceID: UUID? = nil) {
+        if let spaceID {
+            closedTabsBySpace.removeValue(forKey: spaceID)
+        } else {
+            closedTabsBySpace.removeAll()
+        }
     }
 
     public func canReopenClosedTab(inSpace spaceID: UUID? = nil) -> Bool {
@@ -252,22 +268,37 @@ public final class TabStore {
 
         tabs.remove(at: globalIndex)
 
-        // Record only normal tabs in the bounded 25-entry per-Space closed-tab stack.
+        // A79: Record only eligible normal tabs in the bounded 25-entry per-Space closed-tab stack.
+        // Never record private tabs, OAuth/SSO callback secrets, credential URLs, or blank popups.
         if case .space(let spaceID) = closedTab.identity {
-            var stack = closedTabsBySpace[spaceID] ?? []
-            stack.append(
-                ClosedTabRecord(
-                    title: closedTab.title,
-                    url: closedTab.url,
-                    spaceID: spaceID,
-                    wasPinned: closedTab.isPinned,
-                    pinID: closedTab.pinID
-                )
-            )
-            if stack.count > Self.maxClosedTabsPerSpace {
-                stack.removeFirst(stack.count - Self.maxClosedTabsPerSpace)
+            let shouldRecordClosedTab: Bool
+            if closedTab.isStartPage {
+                shouldRecordClosedTab = true
+            } else if let url = closedTab.url, PrivacyBoundary.isEligibleForPersistence(url: url) {
+                shouldRecordClosedTab = true
+            } else {
+                shouldRecordClosedTab = false
             }
-            closedTabsBySpace[spaceID] = stack
+
+            if shouldRecordClosedTab {
+                let safeTitle = closedTab.isStartPage
+                    ? "Start Page"
+                    : PrivacyBoundary.sanitizedTitle(closedTab.title, fallbackURL: closedTab.url)
+                var stack = closedTabsBySpace[spaceID] ?? []
+                stack.append(
+                    ClosedTabRecord(
+                        title: safeTitle,
+                        url: closedTab.isStartPage ? nil : closedTab.url,
+                        spaceID: spaceID,
+                        wasPinned: closedTab.isPinned,
+                        pinID: closedTab.pinID
+                    )
+                )
+                if stack.count > Self.maxClosedTabsPerSpace {
+                    stack.removeFirst(stack.count - Self.maxClosedTabsPerSpace)
+                }
+                closedTabsBySpace[spaceID] = stack
+            }
         }
 
         let remainingInIdentity = tabs(in: closedTab.identity)

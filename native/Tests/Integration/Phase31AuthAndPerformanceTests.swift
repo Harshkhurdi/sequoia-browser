@@ -9,6 +9,35 @@ import XCTest
 @testable import SequoiaBrowser
 
 @MainActor
+private final class DisplayLinkFrameWaiter: NSObject {
+    private var didFire = false
+    private var activeLink: CADisplayLink?
+
+    func waitForNextFrame(on window: NSWindow, timeoutSeconds: TimeInterval = 0.1) -> Bool {
+        didFire = false
+        let link = window.displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+        activeLink = link
+        link.add(to: .main, forMode: .default)
+        link.add(to: .main, forMode: .common)
+
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while !didFire && Date() < deadline {
+            _ = RunLoop.main.run(mode: .default, before: deadline)
+        }
+
+        link.invalidate()
+        activeLink = nil
+        return didFire
+    }
+
+    @objc private func handleDisplayLink(_ link: CADisplayLink) {
+        didFire = true
+        link.invalidate()
+        activeLink = nil
+    }
+}
+
+@MainActor
 @Observable
 private final class Phase31ShellHostState {
     var isCommandPalettePresented: Bool = false
@@ -942,64 +971,240 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
         XCTAssertEqual(engine.registry.liveWebViewCount, 6)
 
         // 6 warm-up resident switches excluded from measurements.
+        let displayLinkWaiter = DisplayLinkFrameWaiter()
         for i in 0..<6 {
             engine.selectTab(id: tabIDs[i % tabIDs.count])
-            settlePresentedFrame(in: host, window: window)
+            host.needsLayout = true
+            window.layoutIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            CATransaction.flush()
         }
 
-        // Measure 50 resident-tab switches (A74): separate application/AppKit/CA commit work
-        // (single layoutIfNeeded + displayIfNeeded + CATransaction.flush, zero double-VSync stall)
-        // from the main-runloop VSync presentation boundary cleanly and honestly.
+        // Probe whether this hosted window receives real CADisplayLink display-refresh callbacks.
+        let displayLinkProbeSucceeded = displayLinkWaiter.waitForNextFrame(on: window, timeoutSeconds: 0.1)
+
+        // Measure 50 resident-tab switches across 4 honest stages (A83):
+        // 1. select_model (pure BrowserEngine.selectTab)
+        // 2. layout (SwiftUI/AppKit layout pass)
+        // 3. commit_display (window.displayIfNeeded + CATransaction.flush)
+        // 4. display_link_presented (real macOS 15 NSWindow.displayLink callback; never faked)
         let clock = ContinuousClock()
-        var selectLayoutSamplesMs: [Double] = []
+        var selectModelSamplesMs: [Double] = []
+        var layoutSamplesMs: [Double] = []
         var commitDisplaySamplesMs: [Double] = []
-        var vsyncPresentedSamplesMs: [Double] = []
-        selectLayoutSamplesMs.reserveCapacity(50)
+        var displayLinkSamplesMs: [Double] = []
+        selectModelSamplesMs.reserveCapacity(50)
+        layoutSamplesMs.reserveCapacity(50)
         commitDisplaySamplesMs.reserveCapacity(50)
-        vsyncPresentedSamplesMs.reserveCapacity(50)
+        displayLinkSamplesMs.reserveCapacity(50)
+
+        var displayLinkAvailable = displayLinkProbeSucceeded
+        var displayLinkFiredCount = 0
 
         for i in 0..<50 {
             let targetID = tabIDs[(i + 1) % tabIDs.count]
             let start = clock.now
             autoreleasepool {
                 engine.selectTab(id: targetID)
+                selectModelSamplesMs.append(Self.durationMilliseconds(start.duration(to: clock.now)))
+
                 host.needsLayout = true
                 window.layoutIfNeeded()
                 host.layoutSubtreeIfNeeded()
-                selectLayoutSamplesMs.append(Self.durationMilliseconds(start.duration(to: clock.now)))
+                layoutSamplesMs.append(Self.durationMilliseconds(start.duration(to: clock.now)))
 
                 window.displayIfNeeded()
                 CATransaction.flush()
                 commitDisplaySamplesMs.append(Self.durationMilliseconds(start.duration(to: clock.now)))
 
-                _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.001))
+                if displayLinkAvailable {
+                    if displayLinkWaiter.waitForNextFrame(on: window, timeoutSeconds: 0.1) {
+                        displayLinkFiredCount += 1
+                        displayLinkSamplesMs.append(Self.durationMilliseconds(start.duration(to: clock.now)))
+                    } else if displayLinkFiredCount == 0 {
+                        // Window cannot receive live CADisplayLink callbacks offscreen; stop waiting rather than faking.
+                        displayLinkAvailable = false
+                    }
+                }
             }
-            vsyncPresentedSamplesMs.append(Self.durationMilliseconds(start.duration(to: clock.now)))
         }
 
         // Verify zero evicted reloads across all 6 resident tabs.
+        var extraReloads = 0
         for tabID in tabIDs {
-            XCTAssertEqual(engine.registry.loadCount(for: tabID), 1, "Resident tab switch must never trigger a reload")
+            let loads = engine.registry.loadCount(for: tabID)
+            if loads > 1 { extraReloads += (loads - 1) }
+            XCTAssertEqual(loads, 1, "Resident tab switch must never trigger a reload")
         }
 
-        let sortedSelectLayout = selectLayoutSamplesMs.sorted()
+        let refreshHz = window.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 0
+        let sortedSelectModel = selectModelSamplesMs.sorted()
+        let sortedLayout = layoutSamplesMs.sorted()
         let sortedCommitDisplay = commitDisplaySamplesMs.sorted()
-        let sortedVsync = vsyncPresentedSamplesMs.sorted()
+
+        let displayLinkStatus: String
+        let displayLinkMedianStr: String
+        let displayLinkP95Str: String
+        if displayLinkSamplesMs.count == 50 {
+            let sortedDL = displayLinkSamplesMs.sorted()
+            displayLinkStatus = "LIVE_CADISPLAYLINK"
+            displayLinkMedianStr = String(format: "%.2f", Self.percentile(0.50, sortedValues: sortedDL))
+            displayLinkP95Str = String(format: "%.2f", Self.percentile(0.95, sortedValues: sortedDL))
+        } else if !displayLinkSamplesMs.isEmpty {
+            let sortedDL = displayLinkSamplesMs.sorted()
+            displayLinkStatus = "PARTIAL_\(displayLinkSamplesMs.count)_OF_50"
+            displayLinkMedianStr = String(format: "%.2f", Self.percentile(0.50, sortedValues: sortedDL))
+            displayLinkP95Str = String(format: "%.2f", Self.percentile(0.95, sortedValues: sortedDL))
+        } else {
+            displayLinkStatus = "UNAVAILABLE_OFFSCREEN"
+            displayLinkMedianStr = "NA"
+            displayLinkP95Str = "NA"
+        }
+
         print(
             String(
-                format: "BENCHMARK_TAB_SWITCH_50 count=%d select_layout_median_ms=%.2f select_layout_p95_ms=%.2f commit_display_median_ms=%.2f commit_display_p95_ms=%.2f vsync_presented_median_ms=%.2f vsync_presented_p95_ms=%.2f",
+                format: "BENCHMARK_TAB_SWITCH_50 count=%d reloads=%d refresh_hz=%d select_model_median_ms=%.2f select_model_p95_ms=%.2f layout_median_ms=%.2f layout_p95_ms=%.2f commit_display_median_ms=%.2f commit_display_p95_ms=%.2f display_link_status=%@ display_link_presented_median_ms=%@ display_link_presented_p95_ms=%@",
                 sortedCommitDisplay.count,
-                Self.percentile(0.50, sortedValues: sortedSelectLayout),
-                Self.percentile(0.95, sortedValues: sortedSelectLayout),
+                extraReloads,
+                refreshHz,
+                Self.percentile(0.50, sortedValues: sortedSelectModel),
+                Self.percentile(0.95, sortedValues: sortedSelectModel),
+                Self.percentile(0.50, sortedValues: sortedLayout),
+                Self.percentile(0.95, sortedValues: sortedLayout),
                 Self.percentile(0.50, sortedValues: sortedCommitDisplay),
                 Self.percentile(0.95, sortedValues: sortedCommitDisplay),
-                Self.percentile(0.50, sortedValues: sortedVsync),
-                Self.percentile(0.95, sortedValues: sortedVsync)
+                displayLinkStatus,
+                displayLinkMedianStr,
+                displayLinkP95Str
             )
         )
     }
 
+    // MARK: - A86: Default System WebKit vs Sequoia WebViewRegistry Capability Baseline
+
+    func testA86WebKitEngineCapabilitiesMatchSystemWebKitWithTruthfulSequoiaUA() async throws {
+        // 1. Default system WKWebView using a non-persistent store (never touches personal default store).
+        let systemConfig = WKWebViewConfiguration()
+        systemConfig.websiteDataStore = .nonPersistent()
+        let systemWebView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1024, height: 768), configuration: systemConfig)
+        defer {
+            systemWebView.stopLoading()
+            systemWebView.removeFromSuperview()
+        }
+
+        let echoUAURL = fixtures.originA.url(for: "/echo-ua")
+        let storageURL = fixtures.originA.url(for: "/storage")
+
+        systemWebView.load(URLRequest(url: echoUAURL))
+        try await waitForRawWebView(systemWebView, expectedPath: "/echo-ua")
+        let systemUA = try await evaluateString("document.getElementById('ua').textContent", in: systemWebView)
+
+        // 2. Sequoia WebViewRegistry WKWebView using a disposable Space UUID.
+        let engine = makeDisposableEngine()
+        engine.navigate(input: echoUAURL.absoluteString)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/echo-ua")
+        let sequoiaWebView = try XCTUnwrap(engine.activeWebView)
+        let sequoiaUA = try await evaluateString("document.getElementById('ua').textContent", in: sequoiaWebView)
+
+        // Extract AppleWebKit/<version> engine token from both UAs and assert exact parity.
+        let systemEngineToken = try XCTUnwrap(
+            Self.firstRegexMatch(pattern: #"AppleWebKit/[0-9.]+"#, in: systemUA),
+            "System WKWebView UA missing AppleWebKit version: \(systemUA)"
+        )
+        let sequoiaEngineToken = try XCTUnwrap(
+            Self.firstRegexMatch(pattern: #"AppleWebKit/[0-9.]+"#, in: sequoiaUA),
+            "Sequoia WKWebView UA missing AppleWebKit version: \(sequoiaUA)"
+        )
+        XCTAssertEqual(
+            sequoiaEngineToken,
+            systemEngineToken,
+            "Sequoia WebViewRegistry must use the exact system AppleWebKit engine version"
+        )
+        XCTAssertTrue(sequoiaUA.contains("SequoiaBrowser/0.1.0"), "Expected truthful SequoiaBrowser/0.1.0 token")
+        XCTAssertFalse(sequoiaUA.contains("Safari/"), "Must not spoof Safari/")
+        XCTAssertFalse(sequoiaUA.contains("Chrome/"), "Must not spoof Chrome/")
+        XCTAssertFalse(sequoiaUA.contains("Firefox/"), "Must not spoof Firefox/")
+        XCTAssertTrue(
+            sequoiaWebView.configuration.preferences.isElementFullscreenEnabled,
+            "Element fullscreen must remain enabled in Sequoia WebViewRegistry"
+        )
+
+        // 3. Compare JS, cookies, localStorage, IndexedDB, and fetch() parity on /storage.
+        systemWebView.load(URLRequest(url: storageURL))
+        try await waitForRawWebView(systemWebView, expectedPath: "/storage")
+        engine.navigate(input: storageURL.absoluteString)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/storage")
+
+        let capabilityScript = """
+        const storageRes = await window.sequoiaStorage.writeAll(token);
+        const fetchRes = await fetch('/echo-ua');
+        return {
+          cookie: storageRes.cookie,
+          localStorage: storageRes.localStorage,
+          indexedDB: storageRes.indexedDB,
+          fetchOK: fetchRes.ok
+        };
+        """
+
+        let sysCapsRaw = try await systemWebView.callAsyncJavaScript(
+            capabilityScript,
+            arguments: ["token": "sys-cap-a86"],
+            in: nil,
+            contentWorld: .page
+        )
+        let sysCaps = try XCTUnwrap(sysCapsRaw as? [String: Any])
+        XCTAssertEqual(sysCaps["cookie"] as? String, "sys-cap-a86")
+        XCTAssertEqual(sysCaps["localStorage"] as? String, "sys-cap-a86")
+        XCTAssertEqual(sysCaps["indexedDB"] as? String, "sys-cap-a86")
+        XCTAssertEqual(sysCaps["fetchOK"] as? Bool, true)
+
+        let seqCapsRaw = try await sequoiaWebView.callAsyncJavaScript(
+            capabilityScript,
+            arguments: ["token": "seq-cap-a86"],
+            in: nil,
+            contentWorld: .page
+        )
+        let seqCaps = try XCTUnwrap(seqCapsRaw as? [String: Any])
+        XCTAssertEqual(seqCaps["cookie"] as? String, "seq-cap-a86")
+        XCTAssertEqual(seqCaps["localStorage"] as? String, "seq-cap-a86")
+        XCTAssertEqual(seqCaps["indexedDB"] as? String, "seq-cap-a86")
+        XCTAssertEqual(seqCaps["fetchOK"] as? Bool, true)
+    }
+
     // MARK: - Helpers
+
+    private func waitForRawWebView(
+        _ webView: WKWebView,
+        expectedPath: String,
+        timeout: TimeInterval = 15.0
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if !webView.isLoading,
+               let url = webView.url,
+               url.path == expectedPath
+            {
+                let ready = (try? await webView.evaluateJavaScript("document.readyState") as? String) ?? ""
+                if ready == "complete" {
+                    return
+                }
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTFail("Timed out waiting for raw WKWebView to finish loading \(expectedPath)")
+    }
+
+    private static func firstRegexMatch(pattern: String, in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range, in: text)
+        else {
+            return nil
+        }
+        return String(text[range])
+    }
 
     private func makeTrackedDatabase(at url: URL) throws -> BrowserDatabase {
         let db = try BrowserDatabase(databaseURL: url)

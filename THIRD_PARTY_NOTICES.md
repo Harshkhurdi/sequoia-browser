@@ -1,8 +1,8 @@
 # Dependency and rights inventory
 
-This document distinguishes planned tools, research candidates and actual imports. The first milestone is personal use on one Mac. The GitHub repository is public. Check rights before committing third-party material, even during local development.
+Sequoia Browser's original work is available under the [MIT License](LICENSE). Dependencies, platform frameworks and third-party assets retain their own terms. This inventory separates the components in the native app from development tools and candidates evaluated for future work.
 
-## Planned tools and system components
+## Native components and development tools
 
 | Component | Role and terms |
 | --- | --- |
@@ -10,7 +10,7 @@ This document distinguishes planned tools, research candidates and actual import
 | [Xcode and the Apple SDKs](https://www.apple.com/legal/sla/docs/xcode.pdf) | Apple-licensed tools and system frameworks. Use local signing. No paid membership for this workflow |
 | [WebKit](https://webkit.org/licensing-webkit/) | System WKWebView, WebKit includes LGPL and BSD components. Do not bundle a separate engine |
 | [SQLite](https://www.sqlite.org/copyright.html) | Public-domain system SQLite with FTS5 |
-| [GRDB.swift](https://github.com/groue/GRDB.swift/tree/v7.12.1) | Planned Phase 3 dependency, MIT. Retain its upstream copyright and permission notice with the dependency |
+| [GRDB.swift](https://github.com/groue/GRDB.swift/tree/v7.12.1) | Native runtime dependency, MIT. See the [full notice](#grdbswift-license) below |
 | [XcodeGen](https://github.com/yonaskolb/XcodeGen) | MIT, build tool only |
 | [SwiftLint](https://github.com/realm/SwiftLint), [SwiftFormat](https://github.com/nicklockwood/SwiftFormat) | Optional MIT development tools |
 | [resvg](https://github.com/linebender/resvg) | Optional MPL-2.0 icon rendering tool |
@@ -84,4 +84,14 @@ The following shortlist and browser-compatibility candidates were evaluated on t
 
 For blocking data, record the input revision, checksum, conversion command, converter revision, output checksum and license assessment. EasyList's general terms allow a choice of GPL or Creative Commons Attribution-ShareAlike subject to exceptions. Check each list and external inclusion individually. If rights or usage are unclear, keep the data out of the public repository and use the reviewed fallback. Never assume that a public repository or a high star count grants permission.
 
-The repository's owner has not selected a license for their own work. This inventory grants no additional rights. Before public distribution, obtain the owner's selection, review upstream and artwork terms and include actual required license texts. [GitHub licensing guidance](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/licensing-a-repository).
+## GRDB.swift license
+
+The following notice is reproduced from [GRDB.swift v7.12.1](https://github.com/groue/GRDB.swift/blob/v7.12.1/LICENSE).
+
+> Copyright (C) 2015-2025 Gwendal Roué
+
+> Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+> The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

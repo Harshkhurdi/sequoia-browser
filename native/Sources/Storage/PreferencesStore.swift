@@ -3,10 +3,11 @@ import os
 
 /// Persists non-sensitive user interface and search preferences (`BrowserSettings`).
 ///
-/// Storage isolation (A07 & A31):
+/// Storage isolation (A07, A31, A85):
 /// - In `.standard` runtime mode, persists to `UserDefaults.standard` inside the app's sandbox container.
-/// - In `.hostedTest` runtime mode (or when initialized with an explicit `fileURL` / legacy `suiteName`),
-///   persists strictly to an isolated JSON file inside `temporaryDirectory` using atomic file writes.
+/// - In `.hostedTest` and `.isolatedProfile` (`--disposable-profile`) runtime modes (or when initialized
+///   with an explicit `fileURL` / legacy `suiteName`), persists strictly to an isolated JSON file inside
+///   `temporaryDirectory` using atomic file writes.
 /// - Isolated instances NEVER call `UserDefaults(suiteName:)` (preventing `.plist` leakage into
 ///   `Library/Preferences/`) and NEVER fall back to `UserDefaults.standard`.
 ///
@@ -40,6 +41,10 @@ public final class PreferencesStore: Sendable {
             self.fileURL = isolatedURL
             self.suiteName = runtime.userDefaultsSuiteName
         } else {
+            precondition(
+                !runtime.isDisposableProfile,
+                "Disposable profile runtime modes (.hostedTest / .isolatedProfile) must resolve an isolated preferencesFileURL() and never fall back to UserDefaults.standard"
+            )
             self.backing = .standardUserDefaults
             self.fileURL = nil
             self.suiteName = nil

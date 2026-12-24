@@ -1,38 +1,78 @@
-# Sequoia Browser
+<p align="center">
+  <img src="design-assets/logo-prism-slash.png" alt="" width="88">
+</p>
 
-A personal browser for one Apple Silicon Mac. The first milestone is an app you can open from Finder, use for real websites, quit and reopen without losing your normal tabs.
+<h1 align="center">Sequoia Browser</h1>
 
-**Status** — This repository contains a React design prototype, brand assets and the native build plan. The Swift app starts in Phase 0. The prototype simulates websites. Never enter credentials in it.
+<p align="center">
+  A native macOS browser with separate browsing Spaces, three tab layouts and local search.
+</p>
 
-## Reuse proven work
+<p align="center">
+  <a href="#build-on-your-mac">Build</a> ·
+  <a href="SUPPORT.md">Get help</a> ·
+  <a href="CONTRIBUTING.md">Contribute</a> ·
+  <a href="PRIVACY.md">Privacy</a> ·
+  <a href="LICENSE">MIT License</a>
+</p>
 
-Start each feature with [the reuse policy](AGENTS.md#reuse-before-implementation) and [the project shortlist](THIRD_PARTY_NOTICES.md#project-shortlist). Prefer maintained, well-tested free open-source software for common browser tasks. Keep the native WebKit foundation and the original Sequoia design. Use a library for its behavior and render the result in our controls. Evaluate compatibility before adding a dependency.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="design-assets/ui-dark-vertical-sidebar.png">
+  <img src="design-assets/ui-light-mode.png" alt="Sequoia design preview showing the Start Page, tab controls and browser toolbar" width="100%">
+</picture>
 
-For example, Phase 2 can test an existing fuzzy search library while keeping the command palette identical. Phase 3 uses GRDB and SQLite FTS5 for local persistence. Each phase review explains what was reused, what needed custom code and why.
+*Design preview from the original prototype. The native app is in development. Some controls shown here, including the music player, are planned.*
 
-## Start in Antigravity
+## What you can try
 
-1. Open the repository root on the Mac. If you need a checkout, use `git clone https://github.com/Harshkhurdi/browser-.git` and open `browser-`. Preserve existing work in any checkout.
-2. Read [the free Mac setup](OPEN_SOURCE_STACK_AND_SETUP.md). The first test needs full Xcode and XcodeGen. No npm install, API key, paid Apple account, hosted backend or paid CI is required.
-3. Paste [Prompt 0](ANTIGRAVITY_PROMPTS.md#prompt-0) only. Review the result before starting another phase. The first working address bar arrives in Phase 1.
-4. Use the [local launch procedure](OPEN_SOURCE_STACK_AND_SETUP.md#run-the-local-app) after Phase 0. Test with a disposable profile before using personal accounts.
+- **Separate your sessions.** Open a site in two Spaces to keep its cookies and local storage separate. A shared pin opens the same address in each Space with that Space’s sign-in state.
+- **Move your tabs.** Switch between a vertical sidebar, compact top bar and classic top bar while keeping the current page open.
+- **Find a page again.** Press **⌘K** to search open tabs, favorites, bookmarks and history. The native app uses SQLite full-text search through GRDB.swift.
+- **Pick up where you left off.** Reopen your normal session after a restart. Use **⇧⌘N** for a private tab. Files you save to disk remain there after private browsing ends.
 
-| Phase | What to try |
+Sequoia uses Swift 6, SwiftUI, AppKit and the WebKit engine supplied by macOS. Browsing data lives on your Mac. Websites and search providers still receive requests you send. Read the [privacy guide](PRIVACY.md) and [site compatibility notes](COMPATIBILITY.md) before trying personal accounts.
+
+## Build on your Mac
+
+**Development build** · Apple Silicon · macOS 15.0 deployment target · Full Xcode · XcodeGen
+
+The reference build uses macOS 15.6, Xcode 26.3 and XcodeGen 2.49.1. Use a version of Xcode compatible with your Mac. The first build needs network access to fetch GRDB.swift. The native app requires no Node.js installation, API key or paid developer membership.
+
+From a checkout containing `native/project.yml`, run these commands at the repository root.
+
+```bash
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+(cd native && xcodegen generate && open SequoiaBrowser.xcodeproj)
+```
+
+In Xcode, select **SequoiaBrowser** and **My Mac**, then press **⌘R**. For command-line builds, signing checks and the Release app location, follow the [Mac setup guide](OPEN_SOURCE_STACK_AND_SETUP.md).
+
+If your checkout only contains the React prototype, you can explore the interface but cannot build the native browser from that revision. The prototype simulates websites. Never enter credentials into it.
+
+### Run the tests
+
+With Python 3 available, run the following from the root.
+
+```bash
+./native/Scripts/run-tests.sh
+```
+
+The runner generates the Xcode project, starts two local web origins and runs the macOS test suite. See [Testing](TESTING.md) for regression scenarios and [Performance](PERFORMANCE.md) for measurement targets.
+
+## Roadmap
+
+| Area | Next milestone |
 | --- | --- |
-| 0 | Launch a signed local window and run a real smoke test |
-| 1 | Browse real URLs, manage tabs, switch isolated Spaces |
-| 2 | Switch between sidebar, compact and classic layouts while a page stays live |
-| 3 | Reopen a session, find a bookmark, save a download and verify private browsing |
-| 4 | Check blocking, per-site exceptions and Space management |
-| 5 | Play local music and control supported web media |
-| 6 | Run a personal-use trial, check performance and reopen the local Release app |
+| Privacy and Spaces | Local content blocking, site exceptions and controls to create, rename and delete Spaces |
+| Audio | Ambient sound, local playback and controls for supported web media |
+| Reliability | Upgrade and recovery tests, site compatibility, accessibility and Release profiling |
 
-## Project guide
+The [product requirements](ANTIGRAVITY_SOP_AND_REQUIREMENTS.md) describe the intended behavior. The [dependency inventory](THIRD_PARTY_NOTICES.md) records which libraries the app uses and which are still under evaluation.
 
-- [Agent instructions](AGENTS.md) assign files and review responsibilities.
-- [Browser requirements](ANTIGRAVITY_SOP_AND_REQUIREMENTS.md) define the UI, data model and phase sequence.
-- [Security](SECURITY.md) and [privacy](PRIVACY.md) govern all native implementation.
-- [Tests](TESTING.md), [site compatibility](COMPATIBILITY.md) and [performance](PERFORMANCE.md) define the evidence for review.
-- [Third-party notices](THIRD_PARTY_NOTICES.md) distinguish free development tools from software and assets shipped in the app.
+## Help and contributions
 
-Local means profiles and settings stay on this Mac. Opening sites and submitting searches still contacts the providers you select. No cloud sync or browser telemetry. Keep installers, public downloads, updates for other users, notarization and license selection outside this milestone. Revisit them only after the owner is satisfied.
+Start with [Support](SUPPORT.md) for build problems or site compatibility. Read [Contributing](CONTRIBUTING.md) to propose a change or submit a fix. For possible data exposure or security issues, use the [security reporting instructions](SECURITY.md#reporting-a-vulnerability).
+
+## License
+
+[MIT](LICENSE) © 2026 Harsh Khurdi. Third-party components retain their [own licenses and notices](THIRD_PARTY_NOTICES.md).

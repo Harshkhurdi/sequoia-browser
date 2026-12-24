@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import os
 import XCTest
 @testable import SequoiaBrowser
 
@@ -2000,5 +2001,144 @@ final class BrowserDatabaseTests: XCTestCase {
             )
             try await db2.closeStorage()
         }
+    }
+
+    // MARK: - 23. A85: PreferencesStore Isolated Profile Mode Stays Strictly Inside Temporary Directory
+
+    func testPreferencesStoreIsolatedProfileUsesTemporaryDirectoryAndCleansUp() throws {
+        let sessionID = UUID()
+        let isolatedRuntime = RuntimeEnvironment(
+            mode: .isolatedProfile(sessionID: sessionID),
+            identity: .expected
+        )
+        XCTAssertTrue(isolatedRuntime.isDisposableProfile)
+        XCTAssertFalse(isolatedRuntime.isRunningTests)
+
+        let expectedFileURL = try XCTUnwrap(isolatedRuntime.preferencesFileURL())
+        let tempRoot = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        XCTAssertTrue(
+            expectedFileURL.standardizedFileURL.path.hasPrefix(tempRoot),
+            "A85: .isolatedProfile preferences must reside strictly inside temporaryDirectory"
+        )
+        XCTAssertTrue(
+            expectedFileURL.path.contains("SequoiaDisposableProfiles"),
+            "A85: .isolatedProfile preferences should use SequoiaDisposableProfiles subdirectory"
+        )
+
+        let baselineStandardData = UserDefaults.standard.data(forKey: PreferencesStore.settingsKey)
+        let containerPreferencesDir = FileManager.default
+            .urls(for: .libraryDirectory, in: .userDomainMask)
+            .first?
+            .appendingPathComponent("Preferences", isDirectory: true)
+        let suiteName = try XCTUnwrap(isolatedRuntime.userDefaultsSuiteName)
+        let forbiddenPlistURL = containerPreferencesDir?
+            .appendingPathComponent("\(suiteName).plist", isDirectory: false)
+
+        let store = PreferencesStore(runtime: isolatedRuntime)
+        activePreferencesStores.append(store)
+
+        XCTAssertTrue(store.isIsolated)
+        XCTAssertEqual(store.fileURL, expectedFileURL)
+        XCTAssertEqual(store.suiteName, suiteName)
+
+        var settings = BrowserSettings.default
+        settings.tabArchitecture = .classicTop
+        settings.paletteID = .emerald
+        settings.vibrancyID = .solidMinimal
+        store.saveSettings(settings)
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: expectedFileURL.path))
+        let reloadedStore = PreferencesStore(runtime: isolatedRuntime)
+        XCTAssertEqual(reloadedStore.loadSettings(), settings)
+
+        XCTAssertEqual(
+            UserDefaults.standard.data(forKey: PreferencesStore.settingsKey),
+            baselineStandardData,
+            "A85: .isolatedProfile must NEVER touch UserDefaults.standard"
+        )
+        if let forbiddenPlistURL {
+            XCTAssertFalse(
+                FileManager.default.fileExists(atPath: forbiddenPlistURL.path),
+                "A85: .isolatedProfile must NEVER write a .plist into container Preferences/"
+            )
+        }
+
+        let sessionDir = expectedFileURL.deletingLastPathComponent()
+        store.removeIsolatedSuite()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expectedFileURL.path))
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: sessionDir.path),
+            "A85: removeIsolatedSuite must prune the empty disposable session directory"
+        )
+        XCTAssertEqual(store.loadSettings(), .default)
+    }
+
+    // MARK: - 24. A84: ManagedBrowserStorage Propagates Close Errors & Recovers Cleanly via Retry
+
+    func testManagedBrowserStoragePropagatesCloseErrorAndRecoversViaRetry() async throws {
+        struct SimulatedCloseFailure: Error, Equatable {}
+
+        let isolatedDir = tempRootURL.appendingPathComponent("a84-close-retry", isDirectory: true)
+        try FileManager.default.createDirectory(at: isolatedDir, withIntermediateDirectories: true)
+        let dbURL = isolatedDir.appendingPathComponent("sequoia.sqlite", isDirectory: false)
+
+        let closeAttemptCounter = OSAllocatedUnfairLock(initialState: 0)
+        let managed = track(
+            ManagedBrowserStorage(databaseURL: dbURL) { db in
+                let attempt = closeAttemptCounter.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if attempt == 1 {
+                    throw SimulatedCloseFailure()
+                }
+                try await db.closeStorage()
+            }
+        )
+
+        let initialState = await managed.initializeStorageIfNeeded()
+        XCTAssertEqual(initialState, .ready)
+        try await managed.recordHistoryVisit(
+            spaceID: BrowserSpace.engineeringID,
+            url: "https://a84.example.org/before-close",
+            title: "Before Failed Close",
+            visitedAt: Date()
+        )
+
+        // Attempt 1: closeStorage() MUST propagate the real thrown error (never silently swallow it).
+        do {
+            try await managed.closeStorage()
+            XCTFail("A84: Expected SimulatedCloseFailure to propagate from closeStorage()")
+        } catch is SimulatedCloseFailure {
+            // Expected propagation.
+        }
+
+        // Recovery: retryStorageInitialization() advances lifecycleGeneration, closes prior handle
+        // cleanly (attempt 2), clears isClosed, and re-establishes a healthy .ready pool!
+        let retriedState = await managed.retryStorageInitialization()
+        XCTAssertEqual(retriedState, .ready)
+        XCTAssertTrue(retriedState.isPersistent)
+
+        try await managed.recordHistoryVisit(
+            spaceID: BrowserSpace.engineeringID,
+            url: "https://a84.example.org/after-retry",
+            title: "After Retry Recovery",
+            visitedAt: Date()
+        )
+        let hits = try await managed.searchHistory(
+            spaceID: BrowserSpace.engineeringID,
+            query: "Recovery",
+            limit: 5
+        )
+        XCTAssertEqual(hits.count, 1)
+        XCTAssertEqual(hits.first?.url, "https://a84.example.org/after-retry")
+
+        // Final close succeeds cleanly (attempt 3) and allows clean directory deletion.
+        try await managed.closeStorage()
+        let totalCloseAttempts = closeAttemptCounter.withLock { $0 }
+        XCTAssertEqual(totalCloseAttempts, 3)
+
+        try FileManager.default.removeItem(at: isolatedDir)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: isolatedDir.path))
     }
 }

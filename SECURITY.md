@@ -1,4 +1,16 @@
-# Browser security requirements
+# Security policy
+
+## Reporting a vulnerability
+
+If you suspect a private browsing leak, a permissions bypass or another security flaw, avoid posting details in public issues, discussions or pull requests.
+
+1. Open the [repository security page](https://github.com/Harshkhurdi/sequoia-browser/security). If **Report a vulnerability** is available, use it to send a private report.
+2. If private reporting is unavailable, [open an issue](https://github.com/Harshkhurdi/sequoia-browser/issues/new) titled **Request for a private security contact**. Include only the contact request. Wait for a private channel before sending details.
+3. In the private report, include the affected revision, macOS version, expected behavior, observed impact and minimal steps using synthetic data. Omit account credentials, browsing history, cookies and personal files.
+
+The current development branch is the focus for security fixes. There is no published schedule for patches or backports. For ordinary bugs and setup questions, see [Support](SUPPORT.md).
+
+## Security requirements for contributors
 
 Treat every website, downloaded file, script message and page-provided title as untrusted. Use a patched macOS and system WebKit. Test on an isolated profile.
 

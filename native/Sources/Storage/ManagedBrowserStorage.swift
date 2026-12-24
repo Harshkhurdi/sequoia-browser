@@ -14,14 +14,29 @@ public actor ManagedBrowserStorage: BrowserStorageManaging {
     public let databaseURL: URL
 
     private let busyTimeoutMs: Int
+    private let closeHandler: @Sendable (BrowserDatabase) async throws -> Void
     private var database: BrowserDatabase?
     private var state: StorageAvailabilityState = .initializing
-    private var inFlightInitialization: Task<Result<BrowserDatabase, any Error>, Never>?
+    private var lifecycleGeneration: UInt64 = 0
+    private var inFlightInitialization: (generation: UInt64, task: Task<Result<BrowserDatabase, any Error>, Never>)?
     private var isClosed = false
 
     public init(databaseURL: URL, busyTimeoutMs: Int = 5_000) {
         self.databaseURL = databaseURL
         self.busyTimeoutMs = busyTimeoutMs
+        self.closeHandler = { db in
+            try await db.closeStorage()
+        }
+    }
+
+    internal init(
+        databaseURL: URL,
+        busyTimeoutMs: Int = 5_000,
+        closeHandler: @escaping @Sendable (BrowserDatabase) async throws -> Void
+    ) {
+        self.databaseURL = databaseURL
+        self.busyTimeoutMs = busyTimeoutMs
+        self.closeHandler = closeHandler
     }
 
     public var availabilityState: StorageAvailabilityState {
@@ -32,7 +47,12 @@ public actor ManagedBrowserStorage: BrowserStorageManaging {
         state.recoveryNotice
     }
 
-    // MARK: - Lifecycle & Retry (A03 / A30)
+    private func advanceGeneration() -> UInt64 {
+        lifecycleGeneration &+= 1
+        return lifecycleGeneration
+    }
+
+    // MARK: - Lifecycle & Retry (A03 / A30 / A67 / A84)
 
     public func initializeStorageIfNeeded() async -> StorageAvailabilityState {
         if isClosed {
@@ -50,11 +70,12 @@ public actor ManagedBrowserStorage: BrowserStorageManaging {
             break
         }
 
-        if let existingTask = inFlightInitialization {
-            _ = await existingTask.value
+        if let pending = inFlightInitialization {
+            _ = await pending.task.value
             return state
         }
 
+        let generation = lifecycleGeneration
         let targetURL = databaseURL
         let timeoutMs = busyTimeoutMs
         let openTask = Task.detached(priority: .utility) { () -> Result<BrowserDatabase, any Error> in
@@ -69,16 +90,18 @@ public actor ManagedBrowserStorage: BrowserStorageManaging {
             }
         }
 
-        inFlightInitialization = openTask
+        inFlightInitialization = (generation: generation, task: openTask)
         let result = await openTask.value
-        inFlightInitialization = nil
+        if inFlightInitialization?.generation == generation {
+            inFlightInitialization = nil
+        }
 
-        // If close() was called while initialization was suspended, immediately close the newly opened DB.
-        if isClosed {
+        // A84: If close() or retryStorageInitialization() advanced lifecycleGeneration while
+        // suspended, close this stale DB immediately and never overwrite newer generation state.
+        guard !isClosed, lifecycleGeneration == generation else {
             if case .success(let openedDB) = result {
-                try? await openedDB.closeStorage()
+                try? await closeHandler(openedDB)
             }
-            self.database = nil
             return state
         }
 
@@ -103,40 +126,63 @@ public actor ManagedBrowserStorage: BrowserStorageManaging {
         return state
     }
 
+    /// Advances the lifecycle generation, cleans up any stale pool or in-flight task from prior
+    /// generations (including after a failed or timed-out `close()`), and re-establishes a healthy pool.
     public func retryStorageInitialization() async -> StorageAvailabilityState {
-        if let existingTask = inFlightInitialization {
-            let result = await existingTask.value
-            inFlightInitialization = nil
-            if case .success(let openedDB) = result {
-                try? await openedDB.closeStorage()
+        let retryGeneration = advanceGeneration()
+        isClosed = false
+
+        let priorPending = inFlightInitialization
+        inFlightInitialization = nil
+        if let priorPending {
+            let result = await priorPending.task.value
+            if case .success(let staleDB) = result {
+                try? await closeHandler(staleDB)
+            }
+            guard lifecycleGeneration == retryGeneration, !isClosed else {
+                return state
             }
         }
 
         if let existingDatabase = database {
             database = nil
-            try? await existingDatabase.closeStorage()
+            try? await closeHandler(existingDatabase)
+            guard lifecycleGeneration == retryGeneration, !isClosed else {
+                return state
+            }
         }
 
-        isClosed = false
         state = .initializing
         return await initializeStorageIfNeeded()
     }
 
-    /// Idempotently closes any open database pool and awaits/closes any in-flight open task (A67/A70).
+    /// Idempotently closes any open database pool and awaits/closes any in-flight open task (A67/A70/A84).
+    /// Propagates real close errors to the caller rather than silently swallowing them.
     public func close() async throws {
+        let closeGeneration = advanceGeneration()
         isClosed = true
 
-        if let existingTask = inFlightInitialization {
-            let result = await existingTask.value
-            inFlightInitialization = nil
+        let pending = inFlightInitialization
+        inFlightInitialization = nil
+        if let pending {
+            let result = await pending.task.value
             if case .success(let openedDB) = result {
-                try await openedDB.closeStorage()
+                do {
+                    try await closeHandler(openedDB)
+                } catch {
+                    if lifecycleGeneration == closeGeneration, database == nil {
+                        database = openedDB
+                    }
+                    throw error
+                }
             }
         }
 
         if let existingDatabase = database {
-            database = nil
-            try await existingDatabase.closeStorage()
+            try await closeHandler(existingDatabase)
+            if lifecycleGeneration == closeGeneration {
+                database = nil
+            }
         }
     }
 

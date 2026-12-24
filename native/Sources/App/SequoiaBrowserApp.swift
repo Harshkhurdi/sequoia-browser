@@ -11,6 +11,8 @@ private enum SequoiaLifecycleSignpost {
 @MainActor
 private final class SequoiaAppLifecycleDelegate: NSObject, NSApplicationDelegate {
     weak var engine: BrowserEngine?
+    var preferencesStore: PreferencesStore?
+    var runtime: RuntimeEnvironment?
     var isRunningTests = false
     private var terminationCoordinator: AppTerminationCoordinator?
 
@@ -23,6 +25,8 @@ private final class SequoiaAppLifecycleDelegate: NSObject, NSApplicationDelegate
         if let existing = terminationCoordinator {
             coordinator = existing
         } else {
+            let prefs = preferencesStore
+            let currentRuntime = runtime
             coordinator = AppTerminationCoordinator(
                 flushOperation: { [weak engine] timeout in
                     guard let engine else {
@@ -30,8 +34,20 @@ private final class SequoiaAppLifecycleDelegate: NSObject, NSApplicationDelegate
                     }
                     return await engine.prepareForTermination(timeoutSeconds: timeout)
                 },
-                closeOperation: { [weak engine] in
-                    await engine?.closeStorageForTermination()
+                closeOperation: { [weak engine] timeout in
+                    guard let engine else {
+                        return TerminationFlushReport(outcome: .succeeded)
+                    }
+                    let report = await engine.closeStorageForTermination(timeoutSeconds: timeout)
+                    if let currentRuntime, case .isolatedProfile = currentRuntime.mode {
+                        prefs?.removeIsolatedSuite()
+                        let dir = currentRuntime.storageDirectoryURL()
+                        try? FileManager.default.removeItem(at: dir)
+                    }
+                    return report
+                },
+                discardOperation: { [weak engine] in
+                    engine?.discardUnresolvedPersistenceFailures()
                 }
             )
             terminationCoordinator = coordinator
@@ -112,6 +128,8 @@ struct SequoiaBrowserApp: App {
             }
             .task {
                 appDelegate.isRunningTests = runtime.isRunningTests
+                appDelegate.runtime = runtime
+                appDelegate.preferencesStore = preferencesStore
                 appDelegate.engine = engine
                 guard !runtime.isRunningTests else { return }
                 let bootInterval = SequoiaLifecycleSignpost.signposter.beginInterval("StorageBootstrap")

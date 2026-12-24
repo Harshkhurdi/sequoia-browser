@@ -147,8 +147,22 @@ public final class BrowserEngine {
     @ObservationIgnored
     private var isCapturingFlushErrors: Bool = false
 
+    private struct UnresolvedPersistenceEntry {
+        let key: String
+        let token: ScopedWriteToken
+        let reason: String
+        let retryOperation: @Sendable () async throws -> Void
+    }
+
     @ObservationIgnored
     private var flushCapturedErrors: [String] = []
+
+    @ObservationIgnored
+    private var unresolvedPersistenceFailures: [String: UnresolvedPersistenceEntry] = [:]
+
+    public var hasUnresolvedPersistenceFailures: Bool {
+        !unresolvedPersistenceFailures.isEmpty || downloadManager.hasUnresolvedPersistenceFailures
+    }
 
     @ObservationIgnored
     private var globalWriteGenByCategory: [PersistenceWriteCategory: UInt64] = [:]
@@ -199,7 +213,7 @@ public final class BrowserEngine {
         initialStorageState: StorageAvailabilityState? = nil
     ) {
         let resolvedTabStore = tabStore ?? TabStore(
-            spaces: runtime.isRunningTests
+            spaces: runtime.isDisposableProfile
                 ? BrowserSpace.makeDisposableTestSeeds()
                 : BrowserSpace.defaultSeeds
         )
@@ -350,43 +364,127 @@ public final class BrowserEngine {
         isCapturingFlushErrors = true
         defer { isCapturingFlushErrors = false }
 
-        if storageAvailabilityState.isPersistent && sessionRestoreStatus.allowsSessionOverwrite {
-            let snapshot = makeSessionSnapshot()
-            let storage = self.storage
-            enqueuePersistenceWrite(category: .sessionSnapshot, spaceID: nil) {
-                try await storage.saveSessionSnapshot(snapshot)
-            }
-        }
-
         let waitResult = await awaitWithTimeout(seconds: remainingSeconds()) { [weak self] in
             guard let self else { return [] }
             if let task = self.lastPersistenceTask {
                 await task.value
             }
-            let downloadErrors = await self.downloadManager.flushPendingPersistenceWritesCapturingErrors()
-            return self.flushCapturedErrors + downloadErrors
+
+            // A80: Retry all still-current unresolved pre-termination engine write failures
+            // (pruning any whose scoped generation was invalidated by explicit clearing).
+            self.unresolvedPersistenceFailures = self.unresolvedPersistenceFailures.filter {
+                self.isWriteTokenCurrent($0.value.token)
+            }
+
+            var collectedErrors: [String] = []
+            let pendingEntries = Array(self.unresolvedPersistenceFailures)
+            for (key, entry) in pendingEntries {
+                guard self.isWriteTokenCurrent(entry.token) else {
+                    self.unresolvedPersistenceFailures.removeValue(forKey: key)
+                    continue
+                }
+                do {
+                    try await entry.retryOperation()
+                    self.unresolvedPersistenceFailures.removeValue(forKey: key)
+                } catch is CancellationError {
+                    collectedErrors.append("Persistence retry was cancelled.")
+                } catch {
+                    let message = error.localizedDescription
+                    self.unresolvedPersistenceFailures[key] = UnresolvedPersistenceEntry(
+                        key: entry.key,
+                        token: entry.token,
+                        reason: message,
+                        retryOperation: entry.retryOperation
+                    )
+                    collectedErrors.append(message)
+                }
+            }
+
+            // A80: Retry unresolved download persistence failures cleanly without resurrecting cleared downloads.
+            let downloadErrors = await self.downloadManager.retryUnresolvedPersistenceFailuresCapturingErrors()
+            for err in downloadErrors where !collectedErrors.contains(err) {
+                collectedErrors.append(err)
+            }
+
+            // Save final normal session snapshot when persistent and restore status allows overwrite.
+            if self.storageAvailabilityState.isPersistent && self.sessionRestoreStatus.allowsSessionOverwrite {
+                let snapshot = self.makeSessionSnapshot()
+                let sessionToken = self.captureWriteToken(category: .sessionSnapshot, spaceID: nil)
+                let storage = self.storage
+                do {
+                    try await storage.saveSessionSnapshot(snapshot)
+                    self.unresolvedPersistenceFailures.removeValue(forKey: "session")
+                } catch is CancellationError {
+                    collectedErrors.append("Session snapshot save was cancelled.")
+                } catch {
+                    let message = error.localizedDescription
+                    self.lastPersistenceError = message
+                    self.unresolvedPersistenceFailures["session"] = UnresolvedPersistenceEntry(
+                        key: "session",
+                        token: sessionToken,
+                        reason: message,
+                        retryOperation: {
+                            try await storage.saveSessionSnapshot(snapshot)
+                        }
+                    )
+                    if !collectedErrors.contains(message) {
+                        collectedErrors.append(message)
+                    }
+                }
+            }
+
+            for err in self.flushCapturedErrors where !collectedErrors.contains(err) {
+                if self.hasUnresolvedPersistenceFailures {
+                    collectedErrors.append(err)
+                }
+            }
+            return collectedErrors
         }
 
         if !waitResult.completed {
-            let remaining = max(1, pendingPersistenceCount + downloadManager.pendingPersistenceOperationCount)
+            let remaining = max(
+                1,
+                pendingPersistenceCount
+                    + downloadManager.pendingPersistenceOperationCount
+                    + unresolvedPersistenceFailures.count
+            )
             return TerminationFlushReport(
                 outcome: .timedOut(pendingCount: remaining),
                 pendingOperationsRemaining: remaining
             )
         }
 
-        if !waitResult.errors.isEmpty {
+        if !waitResult.errors.isEmpty || hasUnresolvedPersistenceFailures {
+            let reasons = waitResult.errors.isEmpty
+                ? Array(unresolvedPersistenceFailures.values.map(\.reason))
+                : waitResult.errors
             return TerminationFlushReport(
-                outcome: .failed(reasons: waitResult.errors),
-                pendingOperationsRemaining: pendingPersistenceCount + downloadManager.pendingPersistenceOperationCount
+                outcome: .failed(reasons: reasons),
+                pendingOperationsRemaining: max(
+                    1,
+                    pendingPersistenceCount
+                        + downloadManager.pendingPersistenceOperationCount
+                        + unresolvedPersistenceFailures.count
+                )
             )
         }
 
         hasUnsavedNormalSessionChanges = false
+        lastPersistenceError = nil
         return TerminationFlushReport(outcome: .succeeded, pendingOperationsRemaining: 0)
     }
 
-    public func closeStorageForTermination() async {
+    public func discardUnresolvedPersistenceFailures() {
+        unresolvedPersistenceFailures.removeAll()
+        downloadManager.discardUnresolvedPersistenceFailures()
+        lastPersistenceError = nil
+        hasUnsavedNormalSessionChanges = false
+    }
+
+    /// A84: Tears down live WebViews, removes disposable profile stores if in `.isolatedProfile`,
+    /// and closes SQLite storage within a bounded timeout, surfacing errors/timeouts honestly.
+    @discardableResult
+    public func closeStorageForTermination(timeoutSeconds: TimeInterval = 3.0) async -> TerminationFlushReport {
         pendingSessionSaveTask?.cancel()
         pendingSessionSaveTask = nil
         inFlightBootstrapTask?.cancel()
@@ -397,12 +495,38 @@ public final class BrowserEngine {
             teardownTabResources(for: tab.id)
         }
 
-        try? await storage.closeStorage()
+        if case .isolatedProfile = runtime.mode {
+            await registry.removeAllTrackedPersistentStores()
+        }
+
+        let storage = self.storage
+        let closeResult = await awaitWithTimeout(seconds: timeoutSeconds) {
+            do {
+                try await storage.closeStorage()
+                return []
+            } catch {
+                return [error.localizedDescription]
+            }
+        }
+
+        if !closeResult.completed {
+            return TerminationFlushReport(
+                outcome: .timedOut(pendingCount: 1),
+                pendingOperationsRemaining: 1
+            )
+        }
+        if !closeResult.errors.isEmpty {
+            return TerminationFlushReport(
+                outcome: .failed(reasons: closeResult.errors),
+                pendingOperationsRemaining: 1
+            )
+        }
+        return TerminationFlushReport(outcome: .succeeded, pendingOperationsRemaining: 0)
     }
 
     public func shutdownAndCloseStorage() async {
         _ = await prepareForTermination(timeoutSeconds: 2.0)
-        await closeStorageForTermination()
+        _ = await closeStorageForTermination(timeoutSeconds: 2.0)
     }
 
     private func awaitWithTimeout(
@@ -739,7 +863,11 @@ public final class BrowserEngine {
         if bookmarksForActiveSpace.contains(where: { $0.url == urlString }) {
             bookmarksForActiveSpace.removeAll(where: { $0.url == urlString })
             bookmarksCacheBySpace[spaceID] = bookmarksForActiveSpace
-            enqueuePersistenceWrite(category: .bookmarksAndFavorites, spaceID: spaceID) { [weak self] in
+            enqueuePersistenceWrite(
+                category: .bookmarksAndFavorites,
+                spaceID: spaceID,
+                failureKey: "bookmark:\(spaceID.uuidString):\(urlString)"
+            ) { [weak self] in
                 try await storage.deleteBookmarkByURL(spaceID: spaceID, url: urlString)
                 await self?.refreshBookmarksAndFavorites(for: spaceID)
             }
@@ -761,7 +889,11 @@ public final class BrowserEngine {
             )
             bookmarksForActiveSpace.append(record)
             bookmarksCacheBySpace[spaceID] = bookmarksForActiveSpace
-            enqueuePersistenceWrite(category: .bookmarksAndFavorites, spaceID: spaceID) { [weak self] in
+            enqueuePersistenceWrite(
+                category: .bookmarksAndFavorites,
+                spaceID: spaceID,
+                failureKey: "bookmark:\(spaceID.uuidString):\(urlString)"
+            ) { [weak self] in
                 _ = try await storage.upsertBookmark(record)
                 await self?.refreshBookmarksAndFavorites(for: spaceID)
             }
@@ -773,7 +905,11 @@ public final class BrowserEngine {
         bookmarksForActiveSpace.removeAll(where: { $0.id == id })
         bookmarksCacheBySpace[spaceID] = bookmarksForActiveSpace
         let storage = self.storage
-        enqueuePersistenceWrite(category: .bookmarksAndFavorites, spaceID: spaceID) { [weak self] in
+        enqueuePersistenceWrite(
+            category: .bookmarksAndFavorites,
+            spaceID: spaceID,
+            failureKey: "bookmark-id:\(spaceID.uuidString):\(id)"
+        ) { [weak self] in
             try await storage.deleteBookmark(id: id, spaceID: spaceID)
             await self?.refreshBookmarksAndFavorites(for: spaceID)
         }
@@ -859,7 +995,11 @@ public final class BrowserEngine {
 
     private func persistStartFavorites(spaceID: UUID, slots: [FavoriteSlot]) {
         let storage = self.storage
-        enqueuePersistenceWrite(category: .bookmarksAndFavorites, spaceID: spaceID) {
+        enqueuePersistenceWrite(
+            category: .bookmarksAndFavorites,
+            spaceID: spaceID,
+            failureKey: "favorites:\(spaceID.uuidString)"
+        ) {
             try await storage.saveStartFavorites(spaceID: spaceID, slots: slots)
         }
     }
@@ -932,7 +1072,7 @@ public final class BrowserEngine {
         if storageAvailabilityState.isPersistent && sessionRestoreStatus.allowsSessionOverwrite {
             let snapshot = makeSessionSnapshot()
             let storage = self.storage
-            enqueuePersistenceWrite(category: .sessionSnapshot, spaceID: nil) {
+            enqueuePersistenceWrite(category: .sessionSnapshot, spaceID: nil, failureKey: "session") {
                 try await storage.saveSessionSnapshot(snapshot)
             }
         }
@@ -951,7 +1091,7 @@ public final class BrowserEngine {
         if saveSnapshotIfPending && hadDebouncedSave && storageAvailabilityState.isPersistent && sessionRestoreStatus.allowsSessionOverwrite {
             let snapshot = makeSessionSnapshot()
             let storage = self.storage
-            enqueuePersistenceWrite(category: .sessionSnapshot, spaceID: nil) {
+            enqueuePersistenceWrite(category: .sessionSnapshot, spaceID: nil, failureKey: "session") {
                 try await storage.saveSessionSnapshot(snapshot)
             }
         }
@@ -1242,8 +1382,8 @@ public final class BrowserEngine {
             downloadManager.clearNormalDownloadRecords(for: targetSpaceID)
         }
 
-        // A65 & A66: Distinguish closing tabs (`clearSavedTabsAndPins`) vs unloading live WebViews
-        // while preserving saved tabs, UUIDs, pins, order, selection, and globalPins (`clearSiteData`).
+        // A65, A66, A78, A82: Distinguish closing tabs (`clearSavedTabsAndPins`) vs unloading live WebViews
+        // while preserving saved tabs, UUIDs, pins, order, selection, globalPins, and other Spaces' closed tabs.
         if scope.clearSavedTabsAndPins {
             let currentActiveSpace = tabStore.activeSpaceID
             let currentActiveTab = tabStore.activeTabID
@@ -1254,12 +1394,16 @@ public final class BrowserEngine {
             }
             let remainingOtherTabs = tabStore.tabs.filter { $0.identity != .space(targetSpaceID) }
             let freshStart = BrowserTab(identity: .space(targetSpaceID))
+            // A78/A82: Drop only targetSpaceID's closed tabs while preserving every other Space's undo stack.
+            var preservedClosedTabs = tabStore.closedTabsBySpace
+            preservedClosedTabs.removeValue(forKey: targetSpaceID)
             // A66: Current-Space clearing NEVER deletes globalPins shared with other Spaces!
             let rebuiltStore = TabStore(
                 spaces: tabStore.spaces,
                 initialTabs: remainingOtherTabs + [freshStart],
                 activeSpaceID: currentActiveSpace,
-                globalPins: tabStore.globalPins
+                globalPins: tabStore.globalPins,
+                closedTabsBySpace: preservedClosedTabs
             )
             for (otherSpaceID, tabID) in tabStore.selectedTabBySpace where otherSpaceID != targetSpaceID {
                 if rebuiltStore.tab(withID: tabID)?.identity == .space(otherSpaceID) {
@@ -1274,8 +1418,13 @@ public final class BrowserEngine {
                 rebuiltStore.selectSpace(id: currentActiveSpace)
             }
             self.tabStore = rebuiltStore
-        } else if scope.unloadsLiveWebViewsWhilePreservingTabs {
-            unloadLiveWebViewsPreservingTabs(inSpaceIDs: [targetSpaceID])
+        } else {
+            if scope.unloadsLiveWebViewsWhilePreservingTabs {
+                unloadLiveWebViewsPreservingTabs(inSpaceIDs: [targetSpaceID])
+            }
+            if scope.clearHistory {
+                tabStore.clearClosedTabs(inSpace: targetSpaceID)
+            }
         }
 
         let dbCategories: [String] = [
@@ -1404,14 +1553,20 @@ public final class BrowserEngine {
                 spaces: currentSpaces,
                 initialTabs: [freshStart] + privateTabs,
                 activeSpaceID: currentActiveSpace,
-                globalPins: []
+                globalPins: [],
+                closedTabsBySpace: [:]
             )
             if wasViewingPrivate, rebuiltStore.tab(withID: previousActiveTab) != nil {
                 rebuiltStore.selectTab(id: previousActiveTab)
             }
             self.tabStore = rebuiltStore
-        } else if scope.unloadsLiveWebViewsWhilePreservingTabs {
-            unloadLiveWebViewsPreservingTabs(inSpaceIDs: allNormalSpaceIDs)
+        } else {
+            if scope.unloadsLiveWebViewsWhilePreservingTabs {
+                unloadLiveWebViewsPreservingTabs(inSpaceIDs: allNormalSpaceIDs)
+            }
+            if scope.clearHistory {
+                tabStore.clearClosedTabs(inSpace: nil)
+            }
         }
 
         let dbCategories: [String] = [
@@ -1533,7 +1688,8 @@ public final class BrowserEngine {
             spaces: tabStore.spaces,
             initialTabs: retainedTabs,
             activeSpaceID: previousActiveSpaceID,
-            globalPins: tabStore.globalPins
+            globalPins: tabStore.globalPins,
+            closedTabsBySpace: tabStore.closedTabsBySpace
         )
         for (sid, selectedID) in previousSelectedBySpace {
             if rebuiltStore.tab(withID: selectedID)?.identity == .space(sid) {
@@ -1601,11 +1757,17 @@ public final class BrowserEngine {
                 globalWriteGenByCategory[category, default: 0] &+= 1
             }
         }
+        // A80: Prune any unresolved persistence failures whose scoped generation was invalidated
+        // so explicitly cleared data is NEVER resurrected on later retry or termination.
+        unresolvedPersistenceFailures = unresolvedPersistenceFailures.filter {
+            isWriteTokenCurrent($0.value.token)
+        }
     }
 
     private func enqueuePersistenceWrite(
         category: PersistenceWriteCategory,
         spaceID: UUID?,
+        failureKey: String? = nil,
         token: ScopedWriteToken? = nil,
         operation: @escaping @Sendable () async throws -> Void
     ) {
@@ -1626,6 +1788,9 @@ public final class BrowserEngine {
             }
             do {
                 try await operation()
+                if let failureKey {
+                    self.unresolvedPersistenceFailures.removeValue(forKey: failureKey)
+                }
             } catch is CancellationError {
                 return
             } catch let storageError as StorageRuntimeError {
@@ -1634,12 +1799,30 @@ public final class BrowserEngine {
                 }
                 let message = storageError.localizedDescription
                 self.lastPersistenceError = message
+                self.hasUnsavedNormalSessionChanges = true
+                if let failureKey {
+                    self.unresolvedPersistenceFailures[failureKey] = UnresolvedPersistenceEntry(
+                        key: failureKey,
+                        token: expectedToken,
+                        reason: message,
+                        retryOperation: operation
+                    )
+                }
                 if self.isCapturingFlushErrors {
                     self.flushCapturedErrors.append(message)
                 }
             } catch {
                 let message = error.localizedDescription
                 self.lastPersistenceError = message
+                self.hasUnsavedNormalSessionChanges = true
+                if let failureKey {
+                    self.unresolvedPersistenceFailures[failureKey] = UnresolvedPersistenceEntry(
+                        key: failureKey,
+                        token: expectedToken,
+                        reason: message,
+                        retryOperation: operation
+                    )
+                }
                 if self.isCapturingFlushErrors {
                     self.flushCapturedErrors.append(message)
                 }
@@ -1890,6 +2073,13 @@ public final class BrowserEngine {
             current.isWebContentTerminated = false
         }
 
+        // A81: Explicit reload on a lazy-unloaded active tab materializes its WebView and loads cleanly.
+        if tab.isPendingLazyLoad && registry.existingWebView(for: tab.id) == nil, let url = tab.url {
+            tabStore.updateTab(id: tab.id) { $0.isPendingLazyLoad = false }
+            loadValidatedURL(url, in: tab.id)
+            return
+        }
+
         if let webView = registry.existingWebView(for: tab.id) {
             if webView.url != nil {
                 webView.reload()
@@ -1908,6 +2098,13 @@ public final class BrowserEngine {
         tabStore.updateTab(id: tab.id) { current in
             current.lastError = nil
             current.isWebContentTerminated = false
+        }
+
+        // A81: Explicit hard reload on a lazy-unloaded active tab materializes its WebView and loads cleanly.
+        if tab.isPendingLazyLoad && registry.existingWebView(for: tab.id) == nil, let url = tab.url {
+            tabStore.updateTab(id: tab.id) { $0.isPendingLazyLoad = false }
+            loadValidatedURL(url, in: tab.id)
+            return
         }
 
         if let webView = registry.existingWebView(for: tab.id) {
@@ -2606,7 +2803,12 @@ public final class BrowserEngine {
         let refreshGen = metadataRefreshGeneration
         lastRecordedHistoryURLByTab[tab.id] = urlString
 
-        enqueuePersistenceWrite(category: .history, spaceID: spaceID, token: historyToken) { [weak self] in
+        enqueuePersistenceWrite(
+            category: .history,
+            spaceID: spaceID,
+            failureKey: "history:\(spaceID.uuidString):\(urlString)",
+            token: historyToken
+        ) { [weak self] in
             try await storage.recordHistoryVisit(
                 spaceID: spaceID,
                 url: urlString,
@@ -2637,7 +2839,12 @@ public final class BrowserEngine {
         let historyToken = captureWriteToken(category: .history, spaceID: spaceID)
         let refreshGen = metadataRefreshGeneration
 
-        enqueuePersistenceWrite(category: .history, spaceID: spaceID, token: historyToken) { [weak self] in
+        enqueuePersistenceWrite(
+            category: .history,
+            spaceID: spaceID,
+            failureKey: "history:\(spaceID.uuidString):\(urlString)",
+            token: historyToken
+        ) { [weak self] in
             try await storage.updateHistoryTitle(
                 spaceID: spaceID,
                 url: urlString,

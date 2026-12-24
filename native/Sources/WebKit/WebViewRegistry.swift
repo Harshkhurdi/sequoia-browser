@@ -55,10 +55,10 @@ public final class WebViewRegistry: WebViewRegistryManaging {
             if let existing = persistentStores[spaceID] {
                 return existing
             }
-            if runtime.isRunningTests && !allowProductionSpaceIdentifiersInTests {
+            if runtime.isDisposableProfile && !allowProductionSpaceIdentifiersInTests {
                 precondition(
                     !BrowserSpace.productionSeedIDs.contains(spaceID),
-                    "Automated tests must never instantiate persistent WKWebsiteDataStore with production Space UUIDs (use BrowserSpace.makeDisposableTestSeeds() or UUID())."
+                    "Disposable profiles and automated tests must never instantiate persistent WKWebsiteDataStore with production Space UUIDs (use BrowserSpace.makeDisposableTestSeeds() or UUID())."
                 )
             }
             let store = WKWebsiteDataStore(forIdentifier: spaceID)

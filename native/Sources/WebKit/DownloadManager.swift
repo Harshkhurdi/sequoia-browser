@@ -161,11 +161,24 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
     @ObservationIgnored
     private var pendingPersistenceCount: Int = 0
 
+    private struct UnresolvedDownloadFailure {
+        let record: DownloadRecord
+        let token: GenerationToken
+        let reason: String
+    }
+
     @ObservationIgnored
     private var pendingPersistenceErrors: [String] = []
 
+    @ObservationIgnored
+    private var unresolvedFailedRecords: [UUID: UnresolvedDownloadFailure] = [:]
+
     public var pendingPersistenceOperationCount: Int {
         pendingPersistenceCount
+    }
+
+    public var hasUnresolvedPersistenceFailures: Bool {
+        !unresolvedFailedRecords.isEmpty
     }
 
     public init(
@@ -321,6 +334,10 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
         } else {
             globalClearingGeneration &+= 1
         }
+        // A80: Prune any unresolved failed download writes belonging to the cleared Space(s).
+        unresolvedFailedRecords = unresolvedFailedRecords.filter { _, failure in
+            matchesGeneration(failure.token, spaceID: failure.record.spaceID)
+        }
         let matchingActiveIDs = activeDownloads.compactMap { id, active -> UUID? in
             guard case .space(let activeSpaceID) = active.identity else { return nil }
             if let spaceID, activeSpaceID != spaceID { return nil }
@@ -394,13 +411,14 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
             }
         }
         privateSessionByDownloadID.removeValue(forKey: id)
+        unresolvedFailedRecords.removeValue(forKey: id)
 
         guard let index = downloads.firstIndex(where: { $0.id == id }) else { return }
         let removed = downloads.remove(at: index)
         if !removed.isPrivate {
             let storage = self.storage
             let token = generationToken(for: removed.spaceID)
-            enqueuePersistenceWrite(spaceID: removed.spaceID, token: token) {
+            enqueuePersistenceWrite(spaceID: removed.spaceID, token: token, failedRecord: nil) {
                 try await storage.deleteDownload(id: removed.id)
             }
         }
@@ -417,6 +435,61 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
         let captured = pendingPersistenceErrors
         pendingPersistenceErrors.removeAll()
         return captured
+    }
+
+    /// A80: Retries still-valid unresolved failed download upserts (never resurrecting cleared or
+    /// cancelled records), removes those that succeed, and returns any remaining failure reasons.
+    public func retryUnresolvedPersistenceFailuresCapturingErrors() async -> [String] {
+        if let task = lastPersistenceTask {
+            await task.value
+        }
+
+        // Prune stale/cleared/cancelled failures first.
+        unresolvedFailedRecords = unresolvedFailedRecords.filter { id, failure in
+            !cancelledOrClearedDownloadIDs.contains(id)
+                && matchesGeneration(failure.token, spaceID: failure.record.spaceID)
+        }
+
+        var remainingErrors: [String] = []
+        let candidates = Array(unresolvedFailedRecords)
+        for (id, failure) in candidates {
+            guard !cancelledOrClearedDownloadIDs.contains(id),
+                  matchesGeneration(failure.token, spaceID: failure.record.spaceID)
+            else {
+                unresolvedFailedRecords.removeValue(forKey: id)
+                continue
+            }
+            do {
+                try await storage.upsertDownload(failure.record)
+                unresolvedFailedRecords.removeValue(forKey: id)
+            } catch is CancellationError {
+                remainingErrors.append("Download persistence retry was cancelled.")
+            } catch {
+                let message = error.localizedDescription
+                unresolvedFailedRecords[id] = UnresolvedDownloadFailure(
+                    record: failure.record,
+                    token: failure.token,
+                    reason: message
+                )
+                remainingErrors.append(message)
+            }
+        }
+
+        if !pendingPersistenceErrors.isEmpty {
+            for message in pendingPersistenceErrors where !remainingErrors.contains(message) {
+                if !unresolvedFailedRecords.isEmpty {
+                    remainingErrors.append(message)
+                }
+            }
+            pendingPersistenceErrors.removeAll()
+        }
+
+        return remainingErrors
+    }
+
+    public func discardUnresolvedPersistenceFailures() {
+        unresolvedFailedRecords.removeAll()
+        pendingPersistenceErrors.removeAll()
     }
 
     @discardableResult
@@ -689,7 +762,7 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
         guard !record.isPrivate else { return }
         let expectedToken = token ?? generationToken(for: record.spaceID)
         let storage = self.storage
-        enqueuePersistenceWrite(spaceID: record.spaceID, token: expectedToken) {
+        enqueuePersistenceWrite(spaceID: record.spaceID, token: expectedToken, failedRecord: record) {
             try await storage.upsertDownload(record)
         }
     }
@@ -697,6 +770,7 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
     private func enqueuePersistenceWrite(
         spaceID: UUID?,
         token: GenerationToken,
+        failedRecord: DownloadRecord?,
         operation: @escaping @Sendable () async throws -> Void
     ) {
         pendingPersistenceCount += 1
@@ -715,6 +789,9 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
             }
             do {
                 try await operation()
+                if let failedRecord {
+                    self.unresolvedFailedRecords.removeValue(forKey: failedRecord.id)
+                }
             } catch is CancellationError {
                 return
             } catch let storageError as StorageRuntimeError {
@@ -722,10 +799,24 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
                     return
                 }
                 let message = storageError.localizedDescription
+                if let failedRecord {
+                    self.unresolvedFailedRecords[failedRecord.id] = UnresolvedDownloadFailure(
+                        record: failedRecord,
+                        token: token,
+                        reason: message
+                    )
+                }
                 self.pendingPersistenceErrors.append(message)
                 self.onPersistenceError?(message)
             } catch {
                 let message = error.localizedDescription
+                if let failedRecord {
+                    self.unresolvedFailedRecords[failedRecord.id] = UnresolvedDownloadFailure(
+                        record: failedRecord,
+                        token: token,
+                        reason: message
+                    )
+                }
                 self.pendingPersistenceErrors.append(message)
                 self.onPersistenceError?(message)
             }

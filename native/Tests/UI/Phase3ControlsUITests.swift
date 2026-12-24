@@ -467,6 +467,68 @@ final class Phase3ControlsUITests: XCTestCase {
         }
     }
 
+    // MARK: - Unloaded Tab Card After Site-Data Clear (A81)
+
+    func testUnloadedTabCardRendersCleanlyAcrossThemesAndAllFivePalettes() {
+        let engine = makeIsolatedTestEngine()
+        let unloadedTab = engine.openNewTab(
+            url: URL(string: "http://127.0.0.1:1/cleared-site")!,
+            title: "Cleared Site Tab",
+            activate: true,
+            isPendingLazyLoad: true
+        )
+
+        XCTAssertFalse(unloadedTab.isStartPage)
+        XCTAssertTrue(unloadedTab.isPendingLazyLoad)
+        XCTAssertNil(engine.activeWebView)
+        XCTAssertTrue(
+            BrowserShellView<EmptyView>.shouldShowUnloadedTabCard(
+                for: engine.activeTab,
+                hasActiveWebView: engine.activeWebView != nil
+            )
+        )
+        // Once a live WebView is active or Start Page is active, the unloaded card must hide
+        XCTAssertFalse(
+            BrowserShellView<EmptyView>.shouldShowUnloadedTabCard(
+                for: engine.activeTab,
+                hasActiveWebView: true
+            )
+        )
+        let startTab = BrowserTab(identity: unloadedTab.identity, isStartPage: true, title: "Start Page", url: nil)
+        XCTAssertFalse(
+            BrowserShellView<EmptyView>.shouldShowUnloadedTabCard(
+                for: startTab,
+                hasActiveWebView: false
+            )
+        )
+
+        for theme in [ThemePreference.dark, ThemePreference.light] {
+            for palette in PaletteID.allCases {
+                engine.updateSettings { settings in
+                    settings.theme = theme
+                    settings.paletteID = palette
+                }
+                let harness = Phase3ShellHarness(
+                    engine: engine,
+                    downloadsOpen: false,
+                    bookmarksOpen: false,
+                    settingsOpen: false
+                )
+                let window = makeOffscreenWindow(
+                    rootView: harness,
+                    size: CGSize(width: 960, height: 640),
+                    isDark: theme == .dark
+                )
+                XCTAssertEqual(window.contentView?.bounds.width ?? 0, 960, accuracy: 1.0)
+                XCTAssertEqual(window.contentView?.bounds.height ?? 0, 640, accuracy: 1.0)
+                window.makeFirstResponder(nil)
+                window.contentView = nil
+                window.orderOut(nil)
+                window.close()
+            }
+        }
+    }
+
     // MARK: - Safe Offscreen NSWindow Rendering Helpers (`isReleasedWhenClosed = false`)
 
     private func renderOffscreen<V: View>(_ view: V, size: CGSize, isDark: Bool) {

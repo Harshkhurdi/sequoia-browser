@@ -43,12 +43,25 @@ public struct AppIdentity: Sendable, Equatable {
 public enum RuntimeMode: Sendable, Equatable {
     case standard
     case hostedTest(sessionID: UUID)
+    /// Explicit opt-in isolated Release/manual verification mode (`--disposable-profile` or
+    /// `SEQUOIA_DISPOSABLE_PROFILE=1`): runs full UI against temp storage & disposable Space UUIDs
+    /// so automated profiling NEVER touches the owner's signed-in personal container (A85 / §29).
+    case isolatedProfile(sessionID: UUID)
 
     public var isRunningTests: Bool {
         if case .hostedTest = self {
             return true
         }
         return false
+    }
+
+    public var isDisposableProfile: Bool {
+        switch self {
+        case .standard:
+            return false
+        case .hostedTest, .isolatedProfile:
+            return true
+        }
     }
 }
 
@@ -65,17 +78,23 @@ public struct RuntimeEnvironment: Sendable, Equatable {
         mode.isRunningTests
     }
 
+    public var isDisposableProfile: Bool {
+        mode.isDisposableProfile
+    }
+
     public var userDefaultsSuiteName: String? {
         switch mode {
         case .standard:
             return nil
         case .hostedTest(let sessionID):
             return "\(identity.bundleIdentifier).tests.\(sessionID.uuidString)"
+        case .isolatedProfile(let sessionID):
+            return "\(identity.bundleIdentifier).disposable.\(sessionID.uuidString)"
         }
     }
 
-    /// Resolves an isolated JSON preferences file strictly inside `temporaryDirectory` for hosted tests,
-    /// avoiding `UserDefaults(suiteName:)` writes into the app's sandbox `Preferences/` container.
+    /// Resolves an isolated JSON preferences file strictly inside `temporaryDirectory` for hosted tests
+    /// and opt-in disposable profiling runs, avoiding `UserDefaults(suiteName:)` container writes.
     /// Returns `nil` in `.standard` mode so production uses `UserDefaults.standard` inside the container.
     public func preferencesFileURL(
         temporaryDirectory: URL = FileManager.default.temporaryDirectory
@@ -83,7 +102,7 @@ public struct RuntimeEnvironment: Sendable, Equatable {
         switch mode {
         case .standard:
             return nil
-        case .hostedTest:
+        case .hostedTest, .isolatedProfile:
             return storageDirectoryURL(temporaryDirectory: temporaryDirectory)
                 .appendingPathComponent("preferences.json", isDirectory: false)
         }
@@ -102,6 +121,10 @@ public struct RuntimeEnvironment: Sendable, Equatable {
             return temporaryDirectory
                 .appendingPathComponent("SequoiaBrowserTests", isDirectory: true)
                 .appendingPathComponent(sessionID.uuidString, isDirectory: true)
+        case .isolatedProfile(let sessionID):
+            return temporaryDirectory
+                .appendingPathComponent("SequoiaDisposableProfiles", isDirectory: true)
+                .appendingPathComponent(sessionID.uuidString, isDirectory: true)
         case .standard:
             let base = applicationSupportDirectory ?? temporaryDirectory
             return base.appendingPathComponent(identity.bundleIdentifier, isDirectory: true)
@@ -110,6 +133,7 @@ public struct RuntimeEnvironment: Sendable, Equatable {
 
     public static func detect(
         environment: [String: String] = ProcessInfo.processInfo.environment,
+        arguments: [String] = ProcessInfo.processInfo.arguments,
         hasXCTestClass: Bool = (NSClassFromString("XCTestCase") != nil),
         bundle: Bundle = .main,
         sessionID: UUID = UUID()
@@ -117,9 +141,16 @@ public struct RuntimeEnvironment: Sendable, Equatable {
         let testEnvPresent = environment["XCTestConfigurationFilePath"] != nil
             || environment["XCTestBundlePath"] != nil
             || environment["XCTestSessionIdentifier"] != nil
-        let mode: RuntimeMode = (testEnvPresent || hasXCTestClass)
-            ? .hostedTest(sessionID: sessionID)
-            : .standard
+        let mode: RuntimeMode
+        if testEnvPresent || hasXCTestClass {
+            mode = .hostedTest(sessionID: sessionID)
+        } else if arguments.contains("--disposable-profile")
+            || environment["SEQUOIA_DISPOSABLE_PROFILE"] == "1"
+        {
+            mode = .isolatedProfile(sessionID: sessionID)
+        } else {
+            mode = .standard
+        }
         return RuntimeEnvironment(mode: mode, identity: AppIdentity.from(bundle: bundle))
     }
 }

@@ -208,8 +208,20 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
 
     // MARK: - Single Unmoved Viewport Container
 
+    internal static func shouldShowUnloadedTabCard(
+        for tab: BrowserTab,
+        hasActiveWebView: Bool
+    ) -> Bool {
+        !tab.isStartPage && tab.isPendingLazyLoad && !hasActiveWebView
+    }
+
     private func viewportContainer(viewportWidth: CGFloat) -> some View {
-        ZStack(alignment: .top) {
+        let showUnloadedCard = Self.shouldShowUnloadedTabCard(
+            for: engine.activeTab,
+            hasActiveWebView: engine.activeWebView != nil
+        )
+
+        return ZStack(alignment: .top) {
             // Strictly opaque surface when rendering a live web page (zero double-stacked vibrancy).
             if !engine.activeTab.isStartPage {
                 theme.viewportSurface
@@ -218,8 +230,8 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
 
             // Permanently mounted WebView host: never recreated when layout changes.
             WebViewHostView(webView: engine.activeWebView)
-                .opacity(engine.activeTab.isStartPage ? 0 : 1)
-                .allowsHitTesting(!engine.activeTab.isStartPage)
+                .opacity((engine.activeTab.isStartPage || showUnloadedCard) ? 0 : 1)
+                .allowsHitTesting(!engine.activeTab.isStartPage && !showUnloadedCard)
                 .accessibilityIdentifier("sequoia.viewport.webViewHost")
 
             if engine.activeTab.isStartPage {
@@ -238,6 +250,8 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                         isCommandPalettePresented = true
                     }
                 )
+            } else if showUnloadedCard {
+                unloadedTabCardView
             }
 
             // Status / Recovery Banners (Database recovery, URL rejection, popup blocked, process termination, navigation error)
@@ -256,6 +270,99 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Minimalist Sequoia card shown when a tab is preserved after site-data clearing without auto-reconnecting (A81).
+    private var unloadedTabCardView: some View {
+        let radius = settings.cornerRadiusID
+        let palette = settings.paletteID.tokens
+        let domain = engine.activeDisplayDomain
+
+        return VStack {
+            Spacer(minLength: 24)
+
+            VStack(spacing: 14) {
+                ZStack {
+                    radius.innerShape
+                        .fill(palette.accentSoft(isDark: isDark))
+                        .frame(width: 40, height: 40)
+
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(palette.accent(isDark: isDark))
+                        .accessibilityHidden(true)
+                }
+
+                VStack(spacing: 4) {
+                    Text(engine.activeTab.title)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+
+                    if !domain.isEmpty {
+                        Text(domain)
+                            .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                            .foregroundStyle(theme.textMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                Text("This tab was unloaded to keep your site data cleared without automatically reconnecting.")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(theme.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 10) {
+                    Button {
+                        engine.reload()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("Reload Page")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(palette.accentForeground(isDark: isDark))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(radius.innerShape.fill(palette.accent(isDark: isDark)))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Reload Page")
+                    .accessibilityIdentifier("sequoia.viewport.unloadedTab.reload")
+
+                    Button {
+                        engine.navigate(input: "")
+                    } label: {
+                        Text("Start Page")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(theme.textPrimary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(radius.innerShape.fill(theme.controlFill.color))
+                            .overlay(radius.innerShape.strokeBorder(theme.controlBorder.color, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Start Page")
+                    .accessibilityIdentifier("sequoia.viewport.unloadedTab.startPage")
+                }
+                .padding(.top, 2)
+            }
+            .padding(24)
+            .frame(maxWidth: 380)
+            .background(radius.outerShape.fill(theme.cardFill.color))
+            .overlay(radius.outerShape.strokeBorder(theme.cardBorder.color, lineWidth: 1))
+            .padding(.horizontal, 24)
+
+            Spacer(minLength: 24)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Unloaded tab")
+        .accessibilityIdentifier("sequoia.viewport.unloadedTab")
     }
 
     // MARK: - Active Chrome Switcher

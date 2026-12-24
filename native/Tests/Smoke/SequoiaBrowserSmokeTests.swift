@@ -88,9 +88,24 @@ final class SequoiaBrowserSmokeTests: XCTestCase {
         let standardState = ShellWindowState.initial(for: standardRuntime)
         XCTAssertEqual(standardState.title, "Sequoia Browser")
         XCTAssertFalse(standardState.isIsolatedTestHost)
+
+        // A85: Verify opt-in --disposable-profile isolation never touches personal container paths.
+        let disposableID = UUID()
+        let disposableRuntime = RuntimeEnvironment.detect(
+            environment: [:],
+            arguments: ["SequoiaBrowser", "--disposable-profile"],
+            hasXCTestClass: false,
+            sessionID: disposableID
+        )
+        XCTAssertEqual(disposableRuntime.mode, .isolatedProfile(sessionID: disposableID))
+        XCTAssertFalse(disposableRuntime.isRunningTests)
+        XCTAssertTrue(disposableRuntime.isDisposableProfile)
+        let tempRoot = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        XCTAssertTrue(disposableRuntime.storageDirectoryURL().standardizedFileURL.path.hasPrefix(tempRoot))
+        XCTAssertNotNil(disposableRuntime.preferencesFileURL())
     }
 
-    // MARK: - A73 Bounded Application Termination Coordinator Tests
+    // MARK: - A73 & A84 Bounded Application Termination Coordinator Tests
 
     @MainActor
     func testTerminationCoordinatorNormalQuitSucceedsFastAndClosesStorage() async {
@@ -100,12 +115,14 @@ final class SequoiaBrowserSmokeTests: XCTestCase {
 
         let coordinator = AppTerminationCoordinator(
             timeoutSeconds: 2.0,
+            closeTimeoutSeconds: 1.0,
             flushOperation: { _ in
                 flushCount += 1
                 return TerminationFlushReport(outcome: .succeeded)
             },
-            closeOperation: {
+            closeOperation: { _ in
                 closeCount += 1
+                return TerminationFlushReport(outcome: .succeeded)
             },
             promptOperation: { _, _ in
                 promptCount += 1
@@ -119,6 +136,7 @@ final class SequoiaBrowserSmokeTests: XCTestCase {
         XCTAssertEqual(closeCount, 1)
         XCTAssertEqual(promptCount, 0)
         XCTAssertEqual(coordinator.lastReport?.outcome, .succeeded)
+        XCTAssertEqual(coordinator.lastCloseReport?.outcome, .succeeded)
     }
 
     @MainActor
@@ -129,13 +147,15 @@ final class SequoiaBrowserSmokeTests: XCTestCase {
 
         let coordinator = AppTerminationCoordinator(
             timeoutSeconds: 2.0,
+            closeTimeoutSeconds: 1.0,
             flushOperation: { _ in
                 flushCount += 1
                 try? await Task.sleep(for: .milliseconds(80))
                 return TerminationFlushReport(outcome: .succeeded)
             },
-            closeOperation: {
+            closeOperation: { _ in
                 closeCount += 1
+                return TerminationFlushReport(outcome: .succeeded)
             },
             promptOperation: { _, _ in .cancelQuit }
         )
@@ -169,6 +189,7 @@ final class SequoiaBrowserSmokeTests: XCTestCase {
             var promptedAttempts: [Int] = []
             let coordinator = AppTerminationCoordinator(
                 timeoutSeconds: 2.0,
+                closeTimeoutSeconds: 1.0,
                 flushOperation: { _ in
                     attempts += 1
                     if attempts == 1 {
@@ -179,7 +200,10 @@ final class SequoiaBrowserSmokeTests: XCTestCase {
                     }
                     return TerminationFlushReport(outcome: .succeeded)
                 },
-                closeOperation: { closeCount += 1 },
+                closeOperation: { _ in
+                    closeCount += 1
+                    return TerminationFlushReport(outcome: .succeeded)
+                },
                 promptOperation: { report, retryAttempt in
                     promptedAttempts.append(retryAttempt)
                     XCTAssertTrue(report.userFacingMessage.contains("SQLITE_BUSY"))
@@ -198,10 +222,14 @@ final class SequoiaBrowserSmokeTests: XCTestCase {
             var closeCount = 0
             let coordinator = AppTerminationCoordinator(
                 timeoutSeconds: 2.0,
+                closeTimeoutSeconds: 1.0,
                 flushOperation: { _ in
                     TerminationFlushReport(outcome: .timedOut(pendingCount: 2), pendingOperationsRemaining: 2)
                 },
-                closeOperation: { closeCount += 1 },
+                closeOperation: { _ in
+                    closeCount += 1
+                    return TerminationFlushReport(outcome: .succeeded)
+                },
                 promptOperation: { report, _ in
                     XCTAssertTrue(report.userFacingMessage.contains("timed out"))
                     return .cancelQuit
@@ -212,18 +240,24 @@ final class SequoiaBrowserSmokeTests: XCTestCase {
             XCTAssertEqual(closeCount, 0, "Cancelling quit must keep storage open")
         }
 
-        // 3. Degraded storage with Quit Without Saving closes cleanly and exits without looping.
+        // 3. Degraded storage with Quit Without Saving discards pending failures, closes cleanly, and exits.
         do {
             var closeCount = 0
+            var discardCount = 0
             let coordinator = AppTerminationCoordinator(
                 timeoutSeconds: 2.0,
+                closeTimeoutSeconds: 1.0,
                 flushOperation: { _ in
                     TerminationFlushReport(
                         outcome: .degradedStorage(reason: "Read-only filesystem"),
                         pendingOperationsRemaining: 1
                     )
                 },
-                closeOperation: { closeCount += 1 },
+                closeOperation: { _ in
+                    closeCount += 1
+                    return TerminationFlushReport(outcome: .succeeded)
+                },
+                discardOperation: { discardCount += 1 },
                 promptOperation: { report, _ in
                     XCTAssertTrue(report.userFacingMessage.contains("Read-only filesystem"))
                     return .quitWithoutSaving
@@ -231,15 +265,47 @@ final class SequoiaBrowserSmokeTests: XCTestCase {
             )
             let result = await coordinator.runTerminationSequence()
             XCTAssertTrue(result)
+            XCTAssertEqual(discardCount, 1)
             XCTAssertEqual(closeCount, 1)
         }
 
-        // 4. Permanent failures cannot spin into an infinite retry loop.
+        // 4. A84: Explicit close failure surfaces prompt and recovers on Retry Save & Quit.
+        do {
+            var closeAttempts = 0
+            var promptedReasons: [String] = []
+            let coordinator = AppTerminationCoordinator(
+                timeoutSeconds: 2.0,
+                closeTimeoutSeconds: 1.0,
+                flushOperation: { _ in TerminationFlushReport(outcome: .succeeded) },
+                closeOperation: { _ in
+                    closeAttempts += 1
+                    if closeAttempts == 1 {
+                        return TerminationFlushReport(
+                            outcome: .failed(reasons: ["SQLITE_BUSY during close"]),
+                            pendingOperationsRemaining: 1
+                        )
+                    }
+                    return TerminationFlushReport(outcome: .succeeded)
+                },
+                promptOperation: { report, _ in
+                    promptedReasons.append(report.userFacingMessage)
+                    return .retrySaveAndQuit
+                }
+            )
+            let result = await coordinator.runTerminationSequence()
+            XCTAssertTrue(result)
+            XCTAssertEqual(closeAttempts, 2)
+            XCTAssertEqual(promptedReasons.count, 1)
+            XCTAssertTrue(promptedReasons[0].contains("SQLITE_BUSY during close"))
+        }
+
+        // 5. Permanent failures cannot spin into an infinite retry loop.
         do {
             var flushAttempts = 0
             var promptCalls = 0
             let coordinator = AppTerminationCoordinator(
                 timeoutSeconds: 2.0,
+                closeTimeoutSeconds: 1.0,
                 flushOperation: { _ in
                     flushAttempts += 1
                     return TerminationFlushReport(
@@ -247,7 +313,7 @@ final class SequoiaBrowserSmokeTests: XCTestCase {
                         pendingOperationsRemaining: 1
                     )
                 },
-                closeOperation: {},
+                closeOperation: { _ in TerminationFlushReport(outcome: .succeeded) },
                 promptOperation: { _, retryAttempt in
                     promptCalls += 1
                     return retryAttempt <= AppTerminationCoordinator.maxRetryAttempts ? .retrySaveAndQuit : .cancelQuit

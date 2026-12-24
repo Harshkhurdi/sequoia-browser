@@ -56,6 +56,10 @@ private actor ProxyStorageDouble: BrowserStorageManaging {
     private var failLoadSessionSnapshot: Bool = false
     private var failSaveSessionSnapshot: Bool = false
     private var failListBookmarks: Bool = false
+    private var failUpsertBookmark: Bool = false
+    private var failSaveStartFavorites: Bool = false
+    private var failCloseStorage: Bool = false
+    private var closeStorageDelayMs: UInt64 = 0
 
     init(underlying: BrowserStorageManaging) {
         self.underlying = underlying
@@ -81,6 +85,22 @@ private actor ProxyStorageDouble: BrowserStorageManaging {
         failListBookmarks = shouldFail
     }
 
+    func setFailUpsertBookmark(_ shouldFail: Bool) {
+        failUpsertBookmark = shouldFail
+    }
+
+    func setFailSaveStartFavorites(_ shouldFail: Bool) {
+        failSaveStartFavorites = shouldFail
+    }
+
+    func setFailCloseStorage(_ shouldFail: Bool) {
+        failCloseStorage = shouldFail
+    }
+
+    func setCloseStorageDelay(milliseconds: UInt64) {
+        closeStorageDelayMs = milliseconds
+    }
+
     var recoveryNotice: DatabaseRecoveryNotice? {
         get async { await underlying.recoveryNotice }
     }
@@ -104,6 +124,12 @@ private actor ProxyStorageDouble: BrowserStorageManaging {
     }
 
     func closeStorage() async throws {
+        if closeStorageDelayMs > 0 {
+            try await Task.sleep(for: .milliseconds(closeStorageDelayMs))
+        }
+        if failCloseStorage {
+            throw StorageRuntimeError.unavailable("Simulated closeStorage failure")
+        }
         try await underlying.closeStorage()
     }
 
@@ -144,7 +170,10 @@ private actor ProxyStorageDouble: BrowserStorageManaging {
     }
 
     func upsertBookmark(_ bookmark: BookmarkRecord) async throws -> BookmarkRecord {
-        try await underlying.upsertBookmark(bookmark)
+        if failUpsertBookmark {
+            throw StorageRuntimeError.unavailable("Simulated upsertBookmark failure")
+        }
+        return try await underlying.upsertBookmark(bookmark)
     }
 
     func deleteBookmark(id: Int64, spaceID: UUID) async throws {
@@ -167,6 +196,9 @@ private actor ProxyStorageDouble: BrowserStorageManaging {
     }
 
     func saveStartFavorites(spaceID: UUID, slots: [FavoriteSlot]) async throws {
+        if failSaveStartFavorites {
+            throw StorageRuntimeError.unavailable("Simulated saveStartFavorites failure")
+        }
         try await underlying.saveStartFavorites(spaceID: spaceID, slots: slots)
     }
 
@@ -2029,6 +2061,312 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         XCTAssertNotEqual(refreshFailResult.outcome, .completeSuccess)
         XCTAssertFalse(refreshFailResult.failedCategories.isEmpty)
         XCTAssertFalse(refreshFailResult.errorMessages.isEmpty)
+    }
+
+    // MARK: - Test 21: History Clearing Removes Matching Closed Tabs While Preserving Other Spaces (A78/A82)
+
+    func testA78A82HistoryClearingRemovesMatchingClosedTabsWhilePreservingOtherSpacesUndoHistory() async throws {
+        let tempRoot = try makeTempDirectory(prefix: "p3-a78-a82-closed-tabs")
+        let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
+        let db = try makeTrackedDatabase(at: dbURL)
+
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engID = spaces[0].id
+        let designID = spaces[1].id
+        let readingID = spaces[2].id
+        let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: engID, storage: db)
+        await engine.persistSessionNow()
+
+        let pageAURL = fixtures.originA.url(for: "/page-a")
+        let pageBURL = fixtures.originA.url(for: "/page-b")
+
+        // Open 2 tabs in each Space and close the second tab so every Space has a closed-tab undo entry.
+        for sid in [engID, designID, readingID] {
+            engine.selectSpace(id: sid)
+            engine.navigate(input: pageAURL.absoluteString)
+            let closable = engine.openNewTab(in: .space(sid), url: pageBURL, activate: true)
+            engine.closeTab(id: closable.id)
+            XCTAssertTrue(engine.tabStore.canReopenClosedTab(inSpace: sid))
+        }
+
+        // Clear ONLY Design's history (leaving open tabs & other Spaces' undo history untouched).
+        let historyOnlyScope = DataClearingScope(
+            clearHistory: true,
+            clearSiteData: false,
+            clearDownloads: false,
+            clearBookmarksAndFavorites: false,
+            clearSavedTabsAndPins: false
+        )
+        let designClearResult = await engine.clearCurrentSpaceData(spaceID: designID, scope: historyOnlyScope)
+        XCTAssertEqual(designClearResult.outcome, .completeSuccess)
+
+        // Design closed-tab undo stack must be cleared; Design open tab remains intact.
+        engine.selectSpace(id: designID)
+        XCTAssertFalse(engine.tabStore.canReopenClosedTab(inSpace: designID))
+        XCTAssertNil(engine.reopenClosedTab(), "Design closed-tab stack must be empty after history clear")
+        XCTAssertEqual(engine.tabStore.tabs(inSpace: designID).first?.url, pageAURL)
+
+        // Engineering & Reading closed-tab stacks remain intact and reopen cleanly.
+        engine.selectSpace(id: engID)
+        XCTAssertTrue(engine.tabStore.canReopenClosedTab(inSpace: engID))
+        let reopenedEng = engine.reopenClosedTab()
+        XCTAssertEqual(reopenedEng?.url, pageBURL)
+
+        engine.selectSpace(id: readingID)
+        XCTAssertTrue(engine.tabStore.canReopenClosedTab(inSpace: readingID))
+        let reopenedReading = engine.reopenClosedTab()
+        XCTAssertEqual(reopenedReading?.url, pageBURL)
+
+        // Re-seed closed tabs in all 3 Spaces, then clear all Spaces' history -> all 3 undo stacks clear.
+        for sid in [engID, designID, readingID] {
+            let extra = engine.openNewTab(in: .space(sid), url: pageBURL, activate: false)
+            engine.closeTab(id: extra.id)
+            XCTAssertTrue(engine.tabStore.canReopenClosedTab(inSpace: sid))
+        }
+
+        let allHistoryResult = await engine.clearAllBrowsingData(scope: historyOnlyScope)
+        XCTAssertEqual(allHistoryResult.outcome, .completeSuccess)
+        for sid in [engID, designID, readingID] {
+            XCTAssertFalse(
+                engine.tabStore.canReopenClosedTab(inSpace: sid),
+                "All-Space history clear must clear closedTabsBySpace for every Space"
+            )
+        }
+    }
+
+    // MARK: - Test 22: Auth-Secret URLs & Blank Popups Never Enter Closed-Tab Reopen Stack (A79)
+
+    func testA79AuthSecretURLsAndBlankPopupsNeverEnterClosedTabReopenStack() async throws {
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaceID = spaces[0].id
+        let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: spaceID)
+
+        // 1. Navigate a tab to an OAuth callback with secret query/fragment & sensitive JWT title, then close it.
+        let secretURL = fixtures.originA.url(
+            for: "/oauth/callback?code=CANARY_OAUTH_CODE_991&state=CANARY_STATE&sensitiveTitle=1#access_token=CANARY_JWT_882"
+        )
+        let secretTab = engine.openNewTab(in: .space(spaceID), url: secretURL, activate: true)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/oauth/callback")
+        engine.closeTab(id: secretTab.id)
+
+        XCTAssertFalse(engine.canReopenClosedTab, "OAuth secret callback URL must never enter closedTabsBySpace")
+        let closedAfterSecret = engine.tabStore.closedTabs(inSpace: spaceID)
+        XCTAssertTrue(closedAfterSecret.isEmpty)
+        XCTAssertFalse(closedAfterSecret.contains(where: { ($0.url?.absoluteString ?? "").contains("CANARY_OAUTH_CODE_991") }))
+        XCTAssertFalse(closedAfterSecret.contains(where: { $0.title.contains("eyJhbGciOiJIUzI1NiJ9") }))
+
+        // 2. Open a blank non-StartPage popup via window.open("") and close it -> must never enter closedTabsBySpace.
+        let openerTab = engine.openNewTab(in: .space(spaceID), url: fixtures.originA.url(for: "/auth/opener"), activate: true)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/auth/opener")
+        let openerView = try XCTUnwrap(engine.activeWebView)
+        openerView.configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+
+        let beforePopupIDs = Set(engine.tabs.map(\.id))
+        _ = try await openerView.evaluateJavaScript("window.open('', 'a79_blank', 'width=400,height=400')")
+        try await waitUntil(timeout: 5.0, description: "blank popup created") {
+            engine.tabs.contains(where: { !beforePopupIDs.contains($0.id) })
+        }
+        let blankPopup = try XCTUnwrap(engine.tabs.first(where: { !beforePopupIDs.contains($0.id) }))
+        XCTAssertFalse(blankPopup.isStartPage)
+        XCTAssertNil(blankPopup.url)
+        engine.closeTab(id: blankPopup.id)
+        XCTAssertFalse(engine.canReopenClosedTab, "Blank non-StartPage popup must never enter closedTabsBySpace")
+
+        // 3. Closing a normal non-sensitive page (/page-a) DOES record and reopen cleanly.
+        let normalTab = engine.openNewTab(in: .space(spaceID), url: fixtures.originA.url(for: "/page-a"), activate: true)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/page-a")
+        engine.closeTab(id: normalTab.id)
+
+        XCTAssertTrue(engine.canReopenClosedTab)
+        let reopened = engine.reopenClosedTab()
+        XCTAssertEqual(reopened?.url?.path, "/page-a")
+        _ = openerTab
+    }
+
+    // MARK: - Test 23: Pre-Termination Failed Bookmark & Favorite Writes Report Failure & Retry Cleanly (A80)
+
+    func testA80PreTerminationFailedBookmarkAndFavoriteWritesReportFailureAndRetryCleanly() async throws {
+        let tempRoot = try makeTempDirectory(prefix: "p3-a80-term-retry")
+        let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
+        let realDB = try makeTrackedDatabase(at: dbURL)
+        let proxy = ProxyStorageDouble(underlying: realDB)
+
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engID = spaces[0].id
+        let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: engID, storage: proxy)
+        await engine.persistSessionNow()
+
+        let pageAURL = fixtures.originA.url(for: "/page-a")
+        let favURL = fixtures.originB.url(for: "/")
+
+        engine.navigate(input: pageAURL.absoluteString)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/page-a")
+
+        // Fail both upsertBookmark and saveStartFavorites BEFORE prepareForTermination() is called.
+        await proxy.setFailUpsertBookmark(true)
+        await proxy.setFailSaveStartFavorites(true)
+
+        engine.toggleBookmarkForCurrentTab()
+        engine.updateFavoriteSlot(spaceID: engID, slotIndex: 0, title: "A80 Retry Favorite", url: favURL.absoluteString)
+        await engine.flushPendingPersistenceWrites()
+
+        // While storage is still failing, prepareForTermination() must report `.failed` (never silent success).
+        let failingReport = await engine.prepareForTermination(timeoutSeconds: 2.0)
+        if case .failed = failingReport.outcome {
+            // Expected failure surfaced to user.
+        } else {
+            XCTFail("Expected .failed termination flush while bookmark/favorite storage fails, got \(failingReport.outcome)")
+        }
+
+        // Heal storage and retry prepareForTermination() -> succeeds and saves cleanly with zero duplicates.
+        await proxy.setFailUpsertBookmark(false)
+        await proxy.setFailSaveStartFavorites(false)
+
+        let recoveredReport = await engine.prepareForTermination(timeoutSeconds: 2.0)
+        XCTAssertEqual(recoveredReport.outcome, .succeeded)
+
+        let savedBookmarks = try await realDB.listBookmarks(spaceID: engID)
+        let matchingBookmarks = savedBookmarks.filter { $0.url == pageAURL.absoluteString }
+        XCTAssertEqual(matchingBookmarks.count, 1, "Retried bookmark write must persist exactly once (zero duplicates)")
+        let savedFavorites = try await realDB.listStartFavorites(spaceID: engID)
+        XCTAssertTrue(savedFavorites.contains(where: { $0.url == favURL.absoluteString }))
+
+        // Verify explicitly clearing bookmarks prevents resurrection of a previously failed bookmark write.
+        let pageBURL = fixtures.originA.url(for: "/page-b")
+        engine.navigate(input: pageBURL.absoluteString)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/page-b")
+
+        await proxy.setFailUpsertBookmark(true)
+        engine.toggleBookmarkForCurrentTab()
+        await engine.flushPendingPersistenceWrites()
+
+        let clearBookmarksResult = await engine.clearCurrentSpaceData(
+            spaceID: engID,
+            scope: DataClearingScope(
+                clearHistory: false,
+                clearSiteData: false,
+                clearDownloads: false,
+                clearBookmarksAndFavorites: true,
+                clearSavedTabsAndPins: false
+            )
+        )
+        XCTAssertEqual(clearBookmarksResult.outcome, .completeSuccess)
+
+        await proxy.setFailUpsertBookmark(false)
+        let postClearTermReport = await engine.prepareForTermination(timeoutSeconds: 2.0)
+        XCTAssertEqual(postClearTermReport.outcome, .succeeded)
+        let bookmarksAfterClear = try await realDB.listBookmarks(spaceID: engID)
+        XCTAssertTrue(bookmarksAfterClear.isEmpty, "Cleared bookmark write must never be resurrected on termination retry")
+    }
+
+    // MARK: - Test 24: Site-Data Clear Leaves Unloaded Lazy Tab Without Auto-Reload & Reloads Explicitly (A81)
+
+    func testA81SiteDataClearShowsUnloadedLazyTabWithoutAutoReloadAndReloadsExplicitly() async throws {
+        let tempRoot = try makeTempDirectory(prefix: "p3-a81-lazy-reload")
+        let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
+        let db = try makeTrackedDatabase(at: dbURL)
+
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engID = spaces[0].id
+        let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: engID, storage: db)
+        await engine.persistSessionNow()
+
+        try await fixtures.originA.resetStats()
+        let storageURL = fixtures.originA.url(for: "/storage")
+        engine.navigate(input: storageURL.absoluteString)
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/storage")
+        let initialWebView = try XCTUnwrap(engine.activeWebView)
+        _ = try await callStorageFunction("writeAll", argument: "a81-cookie-val", in: initialWebView)
+
+        let statsBeforeClear = try await fixtures.originA.fetchStats()
+        XCTAssertEqual(statsBeforeClear.requestCount(forPath: "/storage"), 1)
+
+        // Default site-data clear unloads live WebView while preserving active tab as lazy destination.
+        let clearResult = await engine.clearCurrentSpaceData(
+            spaceID: engID,
+            scope: DataClearingScope(
+                clearHistory: true,
+                clearSiteData: true,
+                clearDownloads: true,
+                clearBookmarksAndFavorites: false,
+                clearSavedTabsAndPins: false
+            )
+        )
+        XCTAssertEqual(clearResult.outcome, .completeSuccess)
+        XCTAssertTrue(engine.activeTab.isPendingLazyLoad)
+        XCTAssertNil(engine.activeWebView)
+        XCTAssertEqual(engine.activeTab.url, storageURL)
+
+        // Drain briefly and verify ZERO automatic reload hit the server.
+        await drainMainRunLoop(milliseconds: 150)
+        let statsWhileUnloaded = try await fixtures.originA.fetchStats()
+        XCTAssertEqual(
+            statsWhileUnloaded.requestCount(forPath: "/storage"),
+            1,
+            "Unloaded tab after site-data clear must not auto-reload"
+        )
+
+        // Explicit reload restores live WebView cleanly with cleared site storage.
+        engine.reload()
+        attachActiveWebView(from: engine)
+        try await waitForNavigation(on: engine, expectedPercentEncodedPath: "/storage")
+        XCTAssertFalse(engine.activeTab.isPendingLazyLoad)
+
+        let statsAfterReload = try await fixtures.originA.fetchStats()
+        XCTAssertEqual(statsAfterReload.requestCount(forPath: "/storage"), 2)
+
+        let reloadedWebView = try XCTUnwrap(engine.activeWebView)
+        let storageAfterReload = try await callStorageFunction("readAll", argument: nil, in: reloadedWebView)
+        XCTAssertNil(storageAfterReload["cookie"] as? String)
+        XCTAssertNil(storageAfterReload["localStorage"] as? String)
+        XCTAssertNil(storageAfterReload["indexedDB"] as? String)
+    }
+
+    // MARK: - Test 25: Bounded Close Storage Reports Failure & Timeout Without Hanging (A84)
+
+    func testA84BoundedCloseStorageReportsFailureAndTimeoutWithoutHanging() async throws {
+        // Subcase A: closeStorage() throws -> closeStorageForTermination reports `.failed`.
+        let tempRootA = try makeTempDirectory(prefix: "p3-a84-close-fail")
+        let dbA = try makeTrackedDatabase(at: tempRootA.appendingPathComponent("sequoia.sqlite"))
+        let failProxy = ProxyStorageDouble(underlying: dbA)
+        await failProxy.setFailCloseStorage(true)
+
+        let engineA = makeDisposableEngine(spaces: BrowserSpace.makeDisposableTestSeeds(), storage: failProxy)
+        let failReport = await engineA.closeStorageForTermination(timeoutSeconds: 0.5)
+        if case .failed = failReport.outcome {
+            // Expected explicit close error.
+        } else {
+            XCTFail("Expected .failed closeStorageForTermination outcome, got \(failReport.outcome)")
+        }
+        // Reset proxy failure so tearDown cleanly closes underlying dbA without vnode warnings.
+        await failProxy.setFailCloseStorage(false)
+
+        // Subcase B: closeStorage() sleeps longer than timeout -> reports `.timedOut` promptly without hanging.
+        let tempRootB = try makeTempDirectory(prefix: "p3-a84-close-timeout")
+        let dbB = try makeTrackedDatabase(at: tempRootB.appendingPathComponent("sequoia.sqlite"))
+        let slowProxy = ProxyStorageDouble(underlying: dbB)
+        await slowProxy.setCloseStorageDelay(milliseconds: 2_000)
+
+        let engineB = makeDisposableEngine(spaces: BrowserSpace.makeDisposableTestSeeds(), storage: slowProxy)
+        let start = ContinuousClock.now
+        let timeoutReport = await engineB.closeStorageForTermination(timeoutSeconds: 0.25)
+        let elapsed = start.duration(to: .now)
+        let elapsedSeconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+
+        if case .timedOut = timeoutReport.outcome {
+            // Expected bounded timeout outcome.
+        } else {
+            XCTFail("Expected .timedOut closeStorageForTermination outcome, got \(timeoutReport.outcome)")
+        }
+        XCTAssertLessThan(elapsedSeconds, 1.5, "closeStorageForTermination must stay bounded and never hang")
+
+        // Reset delay so tearDown cleanly closes underlying dbB without vnode warnings.
+        await slowProxy.setCloseStorageDelay(milliseconds: 0)
     }
 
     // MARK: - Helpers

@@ -1,95 +1,142 @@
 import AppKit
 import Foundation
 
-/// User choice when application termination encounters a persistence failure or timeout (A73).
+/// User choice when application termination encounters a persistence or storage-close failure/timeout (A73 & A84).
 public enum TerminationFailureDecision: Sendable, Equatable {
     case retrySaveAndQuit
     case cancelQuit
     case quitWithoutSaving
 }
 
-/// Coordinates bounded, non-reentrant application termination persistence flushing (A67 & A73).
+/// Coordinates bounded, non-reentrant application termination persistence flushing and storage shutdown (A67, A73, A84).
 ///
 /// Guarantees:
-/// - Normal healthy quit finishes rapidly and closes SQLite storage cleanly.
-/// - Repeated quit requests (`⌘Q`) while a flush or failure prompt is in progress are coalesced
+/// - Normal healthy quit finishes rapidly and closes SQLite storage cleanly within a bounded timeout.
+/// - Repeated quit requests (`⌘Q`) while a flush/close or failure prompt is in progress are coalesced
 ///   so duplicate alerts or infinite termination loops never occur.
-/// - Genuine write failures, timeouts, or degraded temporary sessions with unsaved changes present
-///   explicit Retry / Cancel / Quit Without Saving choices rather than silently discarding data.
+/// - Genuine write failures, close failures, timeouts, or degraded temporary sessions with unsaved changes
+///   present explicit Retry / Cancel / Quit Without Saving choices rather than silently discarding data.
+/// - Cancelling quit leaves storage open and healthy; a monotonic `attemptGeneration` prevents late timed-out
+///   tasks from corrupting a retry or closing storage after cancellation.
 @MainActor
 public final class AppTerminationCoordinator {
     public typealias FlushOperation = @MainActor (_ timeoutSeconds: TimeInterval) async -> TerminationFlushReport
-    public typealias CloseOperation = @MainActor () async -> Void
+    public typealias CloseOperation = @MainActor (_ timeoutSeconds: TimeInterval) async -> TerminationFlushReport
+    public typealias DiscardOperation = @MainActor () -> Void
     public typealias PromptOperation = @MainActor (_ report: TerminationFlushReport, _ retryAttempt: Int) async -> TerminationFailureDecision
     public typealias ReplyOperation = @MainActor (_ shouldTerminate: Bool) -> Void
 
     public static let defaultFlushTimeoutSeconds: TimeInterval = 5.0
+    public static let defaultCloseTimeoutSeconds: TimeInterval = 3.0
     public static let maxRetryAttempts: Int = 3
 
-    private let timeoutSeconds: TimeInterval
+    private let flushTimeoutSeconds: TimeInterval
+    private let closeTimeoutSeconds: TimeInterval
     private let flushOperation: FlushOperation
     private let closeOperation: CloseOperation
+    private let discardOperation: DiscardOperation
     private let promptOperation: PromptOperation
 
     public private(set) var isTerminationInProgress: Bool = false
     public private(set) var lastReport: TerminationFlushReport?
+    public private(set) var lastCloseReport: TerminationFlushReport?
+    private var terminationGeneration: UInt64 = 0
 
     public init(
         timeoutSeconds: TimeInterval = AppTerminationCoordinator.defaultFlushTimeoutSeconds,
+        closeTimeoutSeconds: TimeInterval = AppTerminationCoordinator.defaultCloseTimeoutSeconds,
         flushOperation: @escaping FlushOperation,
         closeOperation: @escaping CloseOperation,
+        discardOperation: @escaping DiscardOperation = {},
         promptOperation: @escaping PromptOperation = AppTerminationCoordinator.presentSystemAlert
     ) {
-        self.timeoutSeconds = timeoutSeconds
+        self.flushTimeoutSeconds = timeoutSeconds
+        self.closeTimeoutSeconds = closeTimeoutSeconds
         self.flushOperation = flushOperation
         self.closeOperation = closeOperation
+        self.discardOperation = discardOperation
         self.promptOperation = promptOperation
     }
 
     /// Entry point invoked by `NSApplicationDelegate.applicationShouldTerminate(_:)`.
-    /// Returns `.terminateLater` and drives the bounded async flush/prompt loop once per active quit.
+    /// Returns `.terminateLater` and drives the bounded async flush/close/prompt loop once per active quit.
     public func handleApplicationShouldTerminate(
         reply: @escaping ReplyOperation
     ) -> NSApplication.TerminateReply {
-        // Coalesce repeated ⌘Q presses while an existing flush or prompt is already active.
         guard !isTerminationInProgress else {
             return .terminateLater
         }
         isTerminationInProgress = true
+        terminationGeneration &+= 1
+        let activeGeneration = terminationGeneration
 
         Task { @MainActor [weak self] in
             guard let self else {
                 reply(true)
                 return
             }
-            let shouldTerminate = await self.runTerminationSequence()
+            let shouldTerminate = await self.runTerminationSequence(generation: activeGeneration)
+            guard self.terminationGeneration == activeGeneration else { return }
             self.isTerminationInProgress = false
             reply(shouldTerminate)
         }
         return .terminateLater
     }
 
-    /// Directly executable async sequence for deterministic unit/integration testing (A73).
+    /// Directly executable async sequence for deterministic unit/integration testing (A73 & A84).
     public func runTerminationSequence() async -> Bool {
+        terminationGeneration &+= 1
+        return await runTerminationSequence(generation: terminationGeneration)
+    }
+
+    private func runTerminationSequence(generation: UInt64) async -> Bool {
         var retryAttempt = 0
         while true {
-            let report = await flushOperation(timeoutSeconds)
+            guard terminationGeneration == generation else { return false }
+            let report = await flushOperation(flushTimeoutSeconds)
+            guard terminationGeneration == generation else { return false }
             lastReport = report
 
             if report.outcome.isSuccess {
-                await closeOperation()
-                return true
+                let closeReport = await closeOperation(closeTimeoutSeconds)
+                guard terminationGeneration == generation else { return false }
+                lastCloseReport = closeReport
+                if closeReport.outcome.isSuccess {
+                    return true
+                }
+                // A84: Explicit handling when storage close itself fails or times out!
+                let closeDecision = await promptOperation(closeReport, retryAttempt)
+                guard terminationGeneration == generation else { return false }
+                switch closeDecision {
+                case .retrySaveAndQuit:
+                    retryAttempt += 1
+                    if retryAttempt > Self.maxRetryAttempts {
+                        let finalDecision = await promptOperation(closeReport, retryAttempt)
+                        if finalDecision == .quitWithoutSaving {
+                            discardOperation()
+                            return true
+                        }
+                        return false
+                    }
+                    continue
+                case .cancelQuit:
+                    return false
+                case .quitWithoutSaving:
+                    discardOperation()
+                    return true
+                }
             }
 
             let decision = await promptOperation(report, retryAttempt)
+            guard terminationGeneration == generation else { return false }
             switch decision {
             case .retrySaveAndQuit:
                 retryAttempt += 1
                 if retryAttempt > Self.maxRetryAttempts {
-                    // Prevent unbounded retry loops if storage remains permanently broken.
                     let finalDecision = await promptOperation(report, retryAttempt)
                     if finalDecision == .quitWithoutSaving {
-                        await closeOperation()
+                        discardOperation()
+                        lastCloseReport = await closeOperation(closeTimeoutSeconds)
                         return true
                     }
                     return false
@@ -97,10 +144,12 @@ public final class AppTerminationCoordinator {
                 continue
 
             case .cancelQuit:
+                // A84: Cancelled quit NEVER closes storage; keep active session usable!
                 return false
 
             case .quitWithoutSaving:
-                await closeOperation()
+                discardOperation()
+                lastCloseReport = await closeOperation(closeTimeoutSeconds)
                 return true
             }
         }
