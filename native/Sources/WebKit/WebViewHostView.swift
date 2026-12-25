@@ -26,13 +26,13 @@ public final class WebViewContainerView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    public func attach(_ webView: WKWebView?) {
+    public func attach(_ webView: WKWebView?, preserveFocus: Bool = true) {
         // Fast path: already hosting this exact view with active constraints.
         if let webView, hostedWebView === webView, webView.superview === self, !managedConstraints.isEmpty {
             return
         }
 
-        let shouldRestoreFirstResponder = webView.map { isFirstResponderInside($0) } ?? false
+        let shouldRestoreFirstResponder = preserveFocus && (webView.map { isFirstResponderInside($0) } ?? false)
 
         // Detach any previous view ONLY if it is still attached to this container.
         if let previous = hostedWebView, previous !== webView {
@@ -107,19 +107,21 @@ public final class WebViewContainerView: NSView {
 @MainActor
 public struct WebViewHostView: NSViewRepresentable {
     public let webView: WKWebView?
+    public let preserveFocusOnAttach: Bool
 
-    public init(webView: WKWebView?) {
+    public init(webView: WKWebView?, preserveFocusOnAttach: Bool = true) {
         self.webView = webView
+        self.preserveFocusOnAttach = preserveFocusOnAttach
     }
 
     public func makeNSView(context: Context) -> WebViewContainerView {
         let container = WebViewContainerView(frame: .zero)
-        container.attach(webView)
+        container.attach(webView, preserveFocus: preserveFocusOnAttach)
         return container
     }
 
     public func updateNSView(_ nsView: WebViewContainerView, context: Context) {
-        nsView.attach(webView)
+        nsView.attach(webView, preserveFocus: preserveFocusOnAttach)
     }
 
     public static func dismantleNSView(_ nsView: WebViewContainerView, coordinator: ()) {

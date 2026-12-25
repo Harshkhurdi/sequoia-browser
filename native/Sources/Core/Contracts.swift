@@ -22,9 +22,31 @@ public protocol WebViewRegistryManaging: AnyObject {
     func removeWebView(for tabID: UUID)
     func destroyPrivateSession(_ sessionID: UUID) async
     func clearWebsiteData(for identity: BrowsingIdentity) async
+    func removePersistentStore(forSpace spaceID: UUID) async
     func removeAllTrackedPersistentStores() async
+    func applyContentRuleList(_ ruleList: WKContentRuleList?, to tabID: UUID)
     func loadCount(for tabID: UUID) -> Int
     func recordCommittedLoad(for tabID: UUID)
+}
+
+public extension WebViewRegistryManaging {
+    func removePersistentStore(forSpace spaceID: UUID) async {
+        await clearWebsiteData(for: .space(spaceID))
+    }
+
+    func applyContentRuleList(_ ruleList: WKContentRuleList?, to tabID: UUID) {}
+}
+
+// MARK: - Content Blocking Contract (Phase 4)
+
+@MainActor
+public protocol ContentBlockingManaging: AnyObject {
+    var status: ContentBlockerStatus { get }
+    var compiledRuleList: WKContentRuleList? { get }
+    var activeRuleSummary: ContentBlockerRuleSummary? { get }
+    func prepareIfNeeded() async -> ContentBlockerStatus
+    func retryCompilation() async -> ContentBlockerStatus
+    func invalidateAndRemoveCompiledLists() async
 }
 
 // MARK: - Command Palette Search Contract (Phase 2 & Phase 3)
@@ -71,6 +93,14 @@ public protocol BrowserStorageManaging: Sendable {
     func clearSpaceData(spaceID: UUID, scope: DataClearingScope) async throws
     func clearAllNormalData(scope: DataClearingScope) async throws
 
+    func upsertSiteException(_ exception: SiteProtectionException) async throws
+    func deleteSiteException(spaceID: UUID, host: String) async throws
+    func listSiteExceptions(spaceID: UUID) async throws -> [SiteProtectionException]
+
+    func upsertSpace(_ space: BrowserSpace) async throws
+    func deleteSpace(spaceID: UUID, fallbackActiveSpaceID: UUID) async throws
+    func spaceDataCounts(spaceID: UUID) async throws -> (bookmarkCount: Int, historyCount: Int, downloadCount: Int, exceptionCount: Int)
+
     func initializeStorageIfNeeded() async -> StorageAvailabilityState
     func retryStorageInitialization() async -> StorageAvailabilityState
     func closeStorage() async throws
@@ -97,6 +127,15 @@ public extension BrowserStorageManaging {
     func closeStorage() async throws {}
 
     func updateHistoryTitle(spaceID: UUID, url: String, title: String) async throws {}
+
+    func upsertSiteException(_ exception: SiteProtectionException) async throws {}
+    func deleteSiteException(spaceID: UUID, host: String) async throws {}
+    func listSiteExceptions(spaceID: UUID) async throws -> [SiteProtectionException] { [] }
+    func upsertSpace(_ space: BrowserSpace) async throws {}
+    func deleteSpace(spaceID: UUID, fallbackActiveSpaceID: UUID) async throws {}
+    func spaceDataCounts(spaceID: UUID) async throws -> (bookmarkCount: Int, historyCount: Int, downloadCount: Int, exceptionCount: Int) {
+        (0, 0, 0, 0)
+    }
 
     func clearSpaceData(spaceID: UUID, clearHistory: Bool, clearDownloads: Bool) async throws {
         try await clearSpaceData(
@@ -166,4 +205,72 @@ public actor NoOpBrowserStorage: BrowserStorageManaging {
 
     public func clearSpaceData(spaceID: UUID, scope: DataClearingScope) async throws {}
     public func clearAllNormalData(scope: DataClearingScope) async throws {}
+    public func upsertSiteException(_ exception: SiteProtectionException) async throws {}
+    public func deleteSiteException(spaceID: UUID, host: String) async throws {}
+    public func listSiteExceptions(spaceID: UUID) async throws -> [SiteProtectionException] { [] }
+    public func upsertSpace(_ space: BrowserSpace) async throws {}
+    public func deleteSpace(spaceID: UUID, fallbackActiveSpaceID: UUID) async throws {}
+    public func spaceDataCounts(spaceID: UUID) async throws -> (bookmarkCount: Int, historyCount: Int, downloadCount: Int, exceptionCount: Int) {
+        (0, 0, 0, 0)
+    }
+}
+
+/// No-op content blocker double for isolated tests that do not exercise real WebKit rule compilation.
+@MainActor
+public final class NoOpContentBlocker: ContentBlockingManaging {
+    public var status: ContentBlockerStatus
+    public var compiledRuleList: WKContentRuleList? { nil }
+    public var activeRuleSummary: ContentBlockerRuleSummary? { nil }
+
+    public init(status: ContentBlockerStatus = .disabled) {
+        self.status = status
+    }
+
+    public func prepareIfNeeded() async -> ContentBlockerStatus { status }
+    public func retryCompilation() async -> ContentBlockerStatus { status }
+    public func invalidateAndRemoveCompiledLists() async {}
+}
+
+// MARK: - Phase 5 Music & Web Media Bridge Contracts (Contract C)
+
+@MainActor
+public protocol WebMediaCommandDispatching: AnyObject {
+    func sendMediaCommand(_ command: MediaBridgeCommand, to tabID: UUID)
+}
+
+@MainActor
+public protocol MusicPlaybackControlling: AnyObject {
+    var activeSource: MusicSourceKind { get }
+    var isPlaying: Bool { get }
+    var isMuted: Bool { get }
+    var volume: Double { get }
+    var currentTimeSeconds: Double { get }
+    var durationSeconds: Double? { get }
+    var isIndefiniteStream: Bool { get }
+    var displayTitle: String { get }
+    var displayArtist: String { get }
+    var displayAlbum: String { get }
+    var displaySourceSubtitle: String { get }
+    var activeAmbientPreset: AmbientPreset { get }
+    var activeAmbientPresetIndex: Int { get }
+    var activeLocalTrack: LocalAudioTrack? { get }
+    var activeWebMedia: WebMediaSnapshot? { get }
+    var localTracks: [LocalAudioTrack] { get }
+    var lastPlaybackError: String? { get }
+    var isNowPlayingPublished: Bool { get }
+
+    func togglePlayPause()
+    func nextTrack()
+    func previousTrack()
+    func seek(to seconds: Double)
+    func setVolume(_ volume: Double)
+    func toggleMute()
+    func selectAmbientPreset(index: Int)
+    func selectLocalTrack(id: UUID)
+    func selectWebMediaTab(tabID: UUID)
+    func addLocalAudioFiles(urls: [URL]) async
+    func removeLocalTrack(id: UUID)
+    func handleWebMediaSnapshot(_ snapshot: WebMediaSnapshot)
+    func clearWebMedia(for tabID: UUID)
+    func shutdown()
 }

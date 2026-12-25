@@ -15,6 +15,7 @@ public struct CommandPaletteView: View {
     public let onOpenSettings: () -> Void
     public let onNewTab: () -> Void
     public let onBookmarkCurrentTab: (() -> Void)?
+    public let onToggleMusic: (() -> Void)?
 
     @State private var query: String = ""
     @State private var selectedIndex: Int = 0
@@ -29,7 +30,8 @@ public struct CommandPaletteView: View {
         onDismiss: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
         onNewTab: @escaping () -> Void,
-        onBookmarkCurrentTab: (() -> Void)? = nil
+        onBookmarkCurrentTab: (() -> Void)? = nil,
+        onToggleMusic: (() -> Void)? = nil
     ) {
         self.engine = engine
         self.isDark = isDark
@@ -38,6 +40,7 @@ public struct CommandPaletteView: View {
         self.onOpenSettings = onOpenSettings
         self.onNewTab = onNewTab
         self.onBookmarkCurrentTab = onBookmarkCurrentTab
+        self.onToggleMusic = onToggleMusic
     }
 
     private var settings: BrowserSettings { engine.settings }
@@ -287,9 +290,21 @@ public struct CommandPaletteView: View {
 
                 Spacer(minLength: 8)
 
-                Text(badgeText(for: item.kind))
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(theme.textMuted)
+                if let shortcutBadge = Self.shortcutBadgeText(for: item) {
+                    Text(shortcutBadge)
+                        .font(.system(size: 10.5, weight: .regular, design: .monospaced))
+                        .foregroundStyle(theme.textSecondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(theme.controlBorder.color, lineWidth: 1)
+                        )
+                } else {
+                    Text(badgeText(for: item.kind))
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(theme.textMuted)
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -309,11 +324,27 @@ public struct CommandPaletteView: View {
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
+    internal static func actionIconName(for actionID: CommandActionID?) -> String {
+        switch actionID {
+        case .toggleMusicPlayer:
+            return "music.note"
+        default:
+            return "slider.horizontal.3"
+        }
+    }
+
+    internal static func shortcutBadgeText(for item: CommandPaletteItem) -> String? {
+        guard item.kind == .action, item.actionID == .toggleMusicPlayer else {
+            return nil
+        }
+        return "⇧⌘M"
+    }
+
     @ViewBuilder
     private func iconForItem(_ item: CommandPaletteItem) -> some View {
         switch item.kind {
         case .action:
-            Image(systemName: "slider.horizontal.3")
+            Image(systemName: Self.actionIconName(for: item.actionID))
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(theme.textSecondary)
         case .navigate:
@@ -456,6 +487,8 @@ public struct CommandPaletteView: View {
             engine.reopenClosedTab()
         case .bookmarkCurrentTab:
             onBookmarkCurrentTab?()
+        case .toggleMusicPlayer:
+            onToggleMusic?()
         }
     }
 }

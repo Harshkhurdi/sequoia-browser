@@ -132,13 +132,13 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
         disposableSpaceIDs.removeAll()
 
         // Step 4: Explicitly close every tracked ManagedBrowserStorage and BrowserDatabase.
-        let managedToClose = trackedManagedStorages
+        var managedToClose = trackedManagedStorages
         trackedManagedStorages.removeAll()
         for managed in managedToClose {
             try? await managed.closeStorage()
         }
 
-        let databasesToClose = trackedDatabases
+        var databasesToClose = trackedDatabases
         trackedDatabases.removeAll()
         for db in databasesToClose {
             try? await db.closeStorage()
@@ -146,6 +146,8 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
 
         // Step 5: Release strong references and remove isolated preference files.
         enginesToTeardown.removeAll()
+        managedToClose.removeAll()
+        databasesToClose.removeAll()
         for prefs in isolatedPrefStores {
             prefs.removeIsolatedSuite()
         }

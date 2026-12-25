@@ -1,0 +1,134 @@
+[
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?doubleclick\\.net[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?googlesyndication\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?googleadservices\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?google-analytics\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?googletagmanager\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?adnxs\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?criteo\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?hotjar\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?scorecardresearch\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?connect\\.facebook\\.net[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://127\\.0\\.0\\.1(:[0-9]+)?/blocked-tracker/"
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://127\\.0\\.0\\.1(:[0-9]+)?/ads/blocked-banner"
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://127\\.0\\.0\\.1(:[0-9]+)?/tracker/unsolicited-auth-prompt\\.js"
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "if-domain": [
+        "*accounts.google.com",
+        "*accounts.youtube.com",
+        "*mail.google.com",
+        "*gemini.google.com",
+        "*drive.google.com",
+        "*docs.google.com",
+        "*sheets.google.com",
+        "*slides.google.com",
+        "*calendar.google.com",
+        "*photos.google.com",
+        "*meet.google.com",
+        "*youtube.com",
+        "*googlevideo.com",
+        "*ytimg.com",
+        "*ggpht.com",
+        "*gstatic.com",
+        "*googleusercontent.com",
+        "*apis.google.com",
+        "*oauth2.googleapis.com",
+        "*www.googleapis.com",
+        "*clients1.google.com",
+        "*clients6.google.com",
+        "*myaccount.google.com"
+      ],
+      "load-type": ["first-party"]
+    },
+    "action": { "type": "ignore-previous-rules" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?accounts\\.google\\.com[:/]"
+    },
+    "action": { "type": "ignore-previous-rules" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?oauth2\\.googleapis\\.com[:/]"
+    },
+    "action": { "type": "ignore-previous-rules" }
+  }
+]

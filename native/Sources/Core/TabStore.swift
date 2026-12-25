@@ -707,6 +707,105 @@ public final class TabStore {
         return tab(withID: selected.id)
     }
 
+    // MARK: - Complete Spaces Lifecycle (Phase 4)
+
+    @discardableResult
+    public func createSpace(
+        name: String,
+        dotColorHexDark: String,
+        dotColorHexLight: String,
+        activate: Bool = true
+    ) -> BrowserSpace? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return nil
+        }
+
+        let newSpace = BrowserSpace(
+            id: UUID(),
+            name: trimmed,
+            dotColorHexDark: dotColorHexDark,
+            dotColorHexLight: dotColorHexLight,
+            sortOrder: spaces.count
+        )
+        spaces.append(newSpace)
+
+        let initialTab = BrowserTab(identity: .space(newSpace.id))
+        tabs.append(initialTab)
+        selectedTabBySpace[newSpace.id] = initialTab.id
+        syncGlobalPinsAcrossNormalSpaces()
+
+        if activate {
+            activeSpaceID = newSpace.id
+            activeTabID = initialTab.id
+            touchActiveTimestamp(for: initialTab.id)
+        }
+        return newSpace
+    }
+
+    @discardableResult
+    public func renameSpace(
+        id: UUID,
+        newName: String,
+        dotColorHexDark: String? = nil,
+        dotColorHexLight: String? = nil
+    ) -> BrowserSpace? {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let index = spaces.firstIndex(where: { $0.id == id })
+        else {
+            return nil
+        }
+
+        spaces[index].name = trimmed
+        if let dotColorHexDark {
+            spaces[index].dotColorHexDark = dotColorHexDark
+        }
+        if let dotColorHexLight {
+            spaces[index].dotColorHexLight = dotColorHexLight
+        }
+        return spaces[index]
+    }
+
+    public func deleteSpace(id: UUID) -> (removedTabs: [BrowserTab], fallbackActiveSpaceID: UUID)? {
+        guard spaces.count > 1,
+              let spaceIndex = spaces.firstIndex(where: { $0.id == id })
+        else {
+            return nil
+        }
+
+        let fallbackActiveSpaceID: UUID
+        if activeSpaceID != id, spaces.contains(where: { $0.id == activeSpaceID }) {
+            fallbackActiveSpaceID = activeSpaceID
+        } else if spaceIndex > 0 {
+            fallbackActiveSpaceID = spaces[spaceIndex - 1].id
+        } else {
+            fallbackActiveSpaceID = spaces[1].id
+        }
+
+        let activeWasInDeletedSpace = (activeTab.identity == .space(id))
+        let removedTabs = tabs.filter { $0.identity == .space(id) }
+
+        tabs.removeAll { $0.identity == .space(id) }
+        selectedTabBySpace.removeValue(forKey: id)
+        closedTabsBySpace.removeValue(forKey: id)
+        spaces.remove(at: spaceIndex)
+        for idx in spaces.indices {
+            spaces[idx].sortOrder = idx
+        }
+
+        if activeSpaceID == id || activeWasInDeletedSpace {
+            activeSpaceID = fallbackActiveSpaceID
+            if activeWasInDeletedSpace {
+                let selected = ensureSelectedTab(inSpace: fallbackActiveSpaceID).tab
+                activeTabID = selected.id
+                touchActiveTimestamp(for: selected.id)
+            }
+        }
+
+        return (removedTabs: removedTabs, fallbackActiveSpaceID: fallbackActiveSpaceID)
+    }
+
     // MARK: - Tab Property Mutation Helpers
 
     @discardableResult

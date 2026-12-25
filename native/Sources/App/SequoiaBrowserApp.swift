@@ -11,10 +11,15 @@ private enum SequoiaLifecycleSignpost {
 @MainActor
 private final class SequoiaAppLifecycleDelegate: NSObject, NSApplicationDelegate {
     weak var engine: BrowserEngine?
+    weak var musicController: MusicController?
     var preferencesStore: PreferencesStore?
     var runtime: RuntimeEnvironment?
     var isRunningTests = false
     private var terminationCoordinator: AppTerminationCoordinator?
+
+    func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
+        !(runtime?.isDisposableProfile ?? RuntimeEnvironment.detect().isDisposableProfile)
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !isRunningTests, let engine else {
@@ -34,7 +39,8 @@ private final class SequoiaAppLifecycleDelegate: NSObject, NSApplicationDelegate
                     }
                     return await engine.prepareForTermination(timeoutSeconds: timeout)
                 },
-                closeOperation: { [weak engine] timeout in
+                closeOperation: { [weak engine, weak musicController] timeout in
+                    musicController?.shutdown()
                     guard let engine else {
                         return TerminationFlushReport(outcome: .succeeded)
                     }
@@ -65,12 +71,14 @@ struct SequoiaBrowserApp: App {
     private var appDelegate
 
     @State private var engine: BrowserEngine
+    @State private var musicController: MusicController
     @State private var addressFocusRequestID = UUID()
     @State private var isCommandPalettePresented = false
     @State private var commandPaletteOpensInNewTab = false
     @State private var isSettingsPresented = false
     @State private var isDownloadsPresented = false
     @State private var isBookmarksPresented = false
+    @State private var isMusicPresented = false
 
     private let runtime: RuntimeEnvironment
     private let windowState: ShellWindowState
@@ -84,7 +92,10 @@ struct SequoiaBrowserApp: App {
 
         if detected.isRunningTests {
             self.preferencesStore = nil
-            _engine = State(initialValue: BrowserEngine(runtime: detected))
+            let testEngine = BrowserEngine(runtime: detected)
+            let testMusic = MusicController(runtime: detected, commandDispatcher: testEngine, enableSystemNowPlaying: false)
+            _engine = State(initialValue: testEngine)
+            _musicController = State(initialValue: testMusic)
         } else {
             let prefs = PreferencesStore(runtime: detected)
             self.preferencesStore = prefs
@@ -94,16 +105,29 @@ struct SequoiaBrowserApp: App {
             // and never silently substitute NoOpBrowserStorage in production.
             let dbURL = BrowserDatabase.defaultDatabaseURL(for: detected)
             let storage = ManagedBrowserStorage(databaseURL: dbURL)
+            let contentBlocker = ContentBlockerStore(runtime: detected)
 
             let createdEngine = BrowserEngine(
                 runtime: detected,
                 storage: storage,
+                contentBlocker: contentBlocker,
                 settings: savedSettings
             )
             createdEngine.onSettingsChanged = { updated in
                 prefs.saveSettings(updated)
             }
+            let createdMusic = MusicController(
+                runtime: detected,
+                commandDispatcher: createdEngine
+            )
+            createdEngine.onWebMediaSnapshot = { [weak createdMusic] snapshot in
+                createdMusic?.handleWebMediaSnapshot(snapshot)
+            }
+            createdEngine.onWebMediaCleared = { [weak createdMusic] tabID in
+                createdMusic?.clearWebMedia(for: tabID)
+            }
             _engine = State(initialValue: createdEngine)
+            _musicController = State(initialValue: createdMusic)
         }
         SequoiaLifecycleSignpost.signposter.endInterval("AppInit", initInterval)
     }
@@ -114,11 +138,13 @@ struct SequoiaBrowserApp: App {
                 runtime: runtime,
                 windowState: windowState,
                 engine: engine,
+                musicController: musicController,
                 isCommandPalettePresented: $isCommandPalettePresented,
                 commandPaletteOpensInNewTab: $commandPaletteOpensInNewTab,
                 isSettingsPresented: $isSettingsPresented,
                 isDownloadsPresented: $isDownloadsPresented,
                 isBookmarksPresented: $isBookmarksPresented,
+                isMusicPresented: $isMusicPresented,
                 addressFocusRequestID: addressFocusRequestID
             )
             .onAppear {
@@ -131,8 +157,11 @@ struct SequoiaBrowserApp: App {
                 appDelegate.runtime = runtime
                 appDelegate.preferencesStore = preferencesStore
                 appDelegate.engine = engine
+                appDelegate.musicController = musicController
                 guard !runtime.isRunningTests else { return }
                 let bootInterval = SequoiaLifecycleSignpost.signposter.beginInterval("StorageBootstrap")
+                // Phase 4: Prepare native WKContentRuleList BEFORE first restored page load.
+                await engine.prepareContentBlockerIfNeeded()
                 // A21, A30 & A70: Idempotent one-shot async startup bootstrap & restore
                 // (reopening a closed window never overwrites active live tabs).
                 await engine.bootstrapStorageAndRestoreSession()
@@ -150,6 +179,7 @@ struct SequoiaBrowserApp: App {
                     isSettingsPresented = false
                     isDownloadsPresented = false
                     isBookmarksPresented = false
+                    isMusicPresented = false
                     commandPaletteOpensInNewTab = false
                     isCommandPalettePresented.toggle()
                 },
@@ -157,25 +187,36 @@ struct SequoiaBrowserApp: App {
                     isCommandPalettePresented = false
                     isDownloadsPresented = false
                     isBookmarksPresented = false
+                    isMusicPresented = false
                     isSettingsPresented.toggle()
                 },
                 onToggleDownloads: {
                     isCommandPalettePresented = false
                     isSettingsPresented = false
                     isBookmarksPresented = false
+                    isMusicPresented = false
                     isDownloadsPresented.toggle()
                 },
                 onToggleBookmarks: {
                     isCommandPalettePresented = false
                     isSettingsPresented = false
                     isDownloadsPresented = false
+                    isMusicPresented = false
                     isBookmarksPresented.toggle()
+                },
+                onToggleMusic: {
+                    isCommandPalettePresented = false
+                    isSettingsPresented = false
+                    isDownloadsPresented = false
+                    isBookmarksPresented = false
+                    isMusicPresented.toggle()
                 },
                 onFocusAddressBar: {
                     isCommandPalettePresented = false
                     isSettingsPresented = false
                     isDownloadsPresented = false
                     isBookmarksPresented = false
+                    isMusicPresented = false
                     addressFocusRequestID = UUID()
                 }
             )
@@ -190,13 +231,14 @@ struct SequoiaBrowserApp: App {
             isSettingsPresented = false
             isDownloadsPresented = false
             isBookmarksPresented = false
+            isMusicPresented = false
             commandPaletteOpensInNewTab = true
             isCommandPalettePresented = true
         }
     }
 }
 
-// MARK: - Native Menu Bar & Keyboard Commands (Contract D, preserving ⌘M Minimize & reserving ⇧⌘M)
+// MARK: - Native Menu Bar & Keyboard Commands (Contract D, preserving ⌘M Minimize & wiring ⇧⌘M Music)
 
 private struct SequoiaBrowserCommands: Commands {
     let engine: BrowserEngine
@@ -205,6 +247,7 @@ private struct SequoiaBrowserCommands: Commands {
     let onToggleSettings: () -> Void
     let onToggleDownloads: () -> Void
     let onToggleBookmarks: () -> Void
+    let onToggleMusic: () -> Void
     let onFocusAddressBar: () -> Void
 
     var body: some Commands {
@@ -354,6 +397,11 @@ private struct SequoiaBrowserCommands: Commands {
                 engine.toggleTabPosition()
             }
 
+            Button("Music Player") {
+                onToggleMusic()
+            }
+            .keyboardShortcut("m", modifiers: [.command, .shift])
+
             Divider()
 
             Button("Zoom In") {
@@ -437,11 +485,13 @@ private struct SequoiaAppRootView: View {
     let runtime: RuntimeEnvironment
     let windowState: ShellWindowState
     let engine: BrowserEngine
+    let musicController: MusicController
     @Binding var isCommandPalettePresented: Bool
     @Binding var commandPaletteOpensInNewTab: Bool
     @Binding var isSettingsPresented: Bool
     @Binding var isDownloadsPresented: Bool
     @Binding var isBookmarksPresented: Bool
+    @Binding var isMusicPresented: Bool
     let addressFocusRequestID: UUID
 
     var body: some View {
@@ -455,6 +505,15 @@ private struct SequoiaAppRootView: View {
                 isSettingsPresented: $isSettingsPresented,
                 isDownloadsPresented: $isDownloadsPresented,
                 isBookmarksPresented: $isBookmarksPresented,
+                musicController: musicController,
+                isMusicPresented: $isMusicPresented,
+                onToggleMusic: {
+                    isCommandPalettePresented = false
+                    isSettingsPresented = false
+                    isDownloadsPresented = false
+                    isBookmarksPresented = false
+                    isMusicPresented.toggle()
+                },
                 addressFocusRequestID: addressFocusRequestID
             )
             .frame(minWidth: 680, minHeight: 500)

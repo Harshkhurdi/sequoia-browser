@@ -24,6 +24,9 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
     @Binding public var isSettingsPresented: Bool
     @Binding public var isDownloadsPresented: Bool
     @Binding public var isBookmarksPresented: Bool
+    public let musicController: MusicController?
+    @Binding public var isMusicPresented: Bool
+    public let onToggleMusic: (() -> Void)?
     public let addressFocusRequestID: UUID
     /// Optional frozen date used by deterministic visual snapshot tests.
     public let fixedClockDate: Date?
@@ -41,6 +44,9 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
         isSettingsPresented: Binding<Bool>,
         isDownloadsPresented: Binding<Bool> = .constant(false),
         isBookmarksPresented: Binding<Bool> = .constant(false),
+        musicController: MusicController? = nil,
+        isMusicPresented: Binding<Bool> = .constant(false),
+        onToggleMusic: (() -> Void)? = nil,
         addressFocusRequestID: UUID,
         fixedClockDate: Date? = nil,
         onBookmarkCurrentTab: (() -> Void)? = nil,
@@ -52,6 +58,9 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
         self._isSettingsPresented = isSettingsPresented
         self._isDownloadsPresented = isDownloadsPresented
         self._isBookmarksPresented = isBookmarksPresented
+        self.musicController = musicController
+        self._isMusicPresented = isMusicPresented
+        self.onToggleMusic = onToggleMusic
         self.addressFocusRequestID = addressFocusRequestID
         self.fixedClockDate = fixedClockDate
         self.onBookmarkCurrentTab = onBookmarkCurrentTab
@@ -151,10 +160,25 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                         },
                         onBookmarkCurrentTab: onBookmarkCurrentTab ?? {
                             engine.toggleBookmarkForCurrentTab()
-                        }
+                        },
+                        onToggleMusic: commandOpenMusicAction
                     )
                     .transition(.opacity)
                     .zIndex(40)
+                }
+
+                // 4.5. FROSTED MUSIC PLAYER POPOVER (⇧⌘M)
+                if isMusicPresented, let musicController {
+                    MusicPlayerPopoverView(
+                        music: musicController,
+                        settings: settings,
+                        isDark: isDark,
+                        onDismiss: {
+                            isMusicPresented = false
+                        }
+                    )
+                    .transition(.opacity)
+                    .zIndex(45)
                 }
 
                 // 5. SETTINGS SHEET (⌘,)
@@ -181,7 +205,9 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
         .animation(SequoiaMotion.commandPresent(reduceMotion: reduceMotion), value: isSettingsPresented)
         .animation(SequoiaMotion.commandPresent(reduceMotion: reduceMotion), value: isDownloadsPresented)
         .animation(SequoiaMotion.commandPresent(reduceMotion: reduceMotion), value: isBookmarksPresented)
+        .animation(SequoiaMotion.commandPresent(reduceMotion: reduceMotion), value: isMusicPresented)
         .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: engine.findState.isPresented)
+        .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: engine.floatingVideoSession?.sourceTabID)
         .alert(
             "Share Pin Across Spaces?",
             isPresented: Binding(
@@ -200,7 +226,8 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                 engine.confirmPendingSharePinAcrossSpaces()
             }
         } message: {
-            Text("Sharing this pin adds an independent shortcut across Engineering, Design, and Reading Spaces. Each Space keeps its own isolated cookies and sessions.")
+            let spaceNames = engine.spaces.map(\.name).joined(separator: ", ")
+            Text("Sharing this pin adds an independent shortcut across \(spaceNames.isEmpty ? "all normal Spaces" : "\(spaceNames) Spaces"). Each Space keeps its own isolated cookies and sessions.")
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("sequoia.browserShell")
@@ -215,8 +242,16 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
         !tab.isStartPage && tab.isPendingLazyLoad && !hasActiveWebView
     }
 
+    internal static func shouldShowProtectionDecisionCard(
+        for shieldState: ActiveTabShieldState
+    ) -> Bool {
+        shieldState.isAwaitingInitialProtectionDecision
+    }
+
     private func viewportContainer(viewportWidth: CGFloat) -> some View {
-        let showUnloadedCard = Self.shouldShowUnloadedTabCard(
+        let shieldState = engine.activeTabShieldState()
+        let showProtectionDecisionCard = Self.shouldShowProtectionDecisionCard(for: shieldState)
+        let showUnloadedCard = !showProtectionDecisionCard && Self.shouldShowUnloadedTabCard(
             for: engine.activeTab,
             hasActiveWebView: engine.activeWebView != nil
         )
@@ -230,8 +265,8 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
 
             // Permanently mounted WebView host: never recreated when layout changes.
             WebViewHostView(webView: engine.activeWebView)
-                .opacity((engine.activeTab.isStartPage || showUnloadedCard) ? 0 : 1)
-                .allowsHitTesting(!engine.activeTab.isStartPage && !showUnloadedCard)
+                .opacity((engine.activeTab.isStartPage || showUnloadedCard || showProtectionDecisionCard) ? 0 : 1)
+                .allowsHitTesting(!engine.activeTab.isStartPage && !showUnloadedCard && !showProtectionDecisionCard)
                 .accessibilityIdentifier("sequoia.viewport.webViewHost")
 
             if engine.activeTab.isStartPage {
@@ -244,7 +279,9 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                         || isSettingsPresented
                         || isDownloadsPresented
                         || isBookmarksPresented
-                        || engine.findState.isPresented,
+                        || isMusicPresented
+                        || engine.findState.isPresented
+                        || showProtectionDecisionCard,
                     onOpenCommandBar: {
                         commandPaletteOpensInNewTab = false
                         isCommandPalettePresented = true
@@ -252,6 +289,11 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                 )
             } else if showUnloadedCard {
                 unloadedTabCardView
+            }
+
+            if showProtectionDecisionCard {
+                protectionDecisionCardView(state: shieldState)
+                    .zIndex(15)
             }
 
             // Status / Recovery Banners (Database recovery, URL rejection, popup blocked, process termination, navigation error)
@@ -268,8 +310,123 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                 .transition(.opacity)
                 .zIndex(20)
             }
+
+            // Automatic Floating Video Player Overlay (Phase 5.1 — strictly inside content viewport)
+            if let floatingSession = engine.floatingVideoSession,
+               let floatingWebView = engine.floatingVideoWebView
+            {
+                FloatingVideoOverlayView(
+                    engine: engine,
+                    session: floatingSession,
+                    webView: floatingWebView,
+                    isDark: isDark
+                )
+                .transition(.opacity)
+                .zIndex(25)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Non-intrusive Sequoia protection notice card shown when content blocker compilation failed
+    /// before initial navigation so the user explicitly chooses to retry or continue unprotected.
+    private func protectionDecisionCardView(state: ActiveTabShieldState) -> some View {
+        let radius = settings.cornerRadiusID
+        let palette = settings.paletteID.tokens
+        let warningColor = Color(hex: isDark ? "#F87171" : "#DC2626")
+
+        return ZStack {
+            theme.viewportSurface.opacity(0.92)
+                .ignoresSafeArea()
+
+            VStack {
+                Spacer(minLength: 24)
+
+                VStack(spacing: 14) {
+                    ZStack {
+                        radius.innerShape
+                            .fill(warningColor.opacity(isDark ? 0.16 : 0.10))
+                            .frame(width: 42, height: 42)
+
+                        Image(systemName: "exclamationmark.shield")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(warningColor)
+                            .accessibilityHidden(true)
+                    }
+
+                    VStack(spacing: 5) {
+                        Text("Content Protection Unavailable")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                            .multilineTextAlignment(.center)
+
+                        if let host = state.host {
+                            Text(host)
+                                .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                                .foregroundStyle(theme.textMuted)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+
+                    Text("\(state.blockerStatus.summaryLabel). Sequoia paused this navigation instead of silently loading without protection.")
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(theme.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            engine.retryPendingProtectedNavigation()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("Retry Protection")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundStyle(palette.accentForeground(isDark: isDark))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(radius.innerShape.fill(palette.accent(isDark: isDark)))
+                            .contentShape(radius.innerShape)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Retry Protection")
+                        .accessibilityIdentifier("sequoia.viewport.protectionDecision.retry")
+
+                        Button {
+                            engine.proceedUnprotectedForPendingBlockedNavigation()
+                        } label: {
+                            Text("Continue Without Protection")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(theme.textPrimary)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(radius.innerShape.fill(theme.controlFill.color))
+                                .overlay(radius.innerShape.strokeBorder(theme.controlBorder.color, lineWidth: 1))
+                                .contentShape(radius.innerShape)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Continue Without Protection")
+                        .accessibilityIdentifier("sequoia.viewport.protectionDecision.continue")
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(24)
+                .frame(maxWidth: 420)
+                .background(radius.outerShape.fill(theme.dialogSurface.color))
+                .overlay(radius.outerShape.strokeBorder(theme.dialogBorder.color, lineWidth: 1))
+                .shadow(color: Color.black.opacity(isDark ? 0.38 : 0.14), radius: 18, y: 8)
+                .padding(.horizontal, 24)
+
+                Spacer(minLength: 24)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Content protection decision required")
+        .accessibilityIdentifier("sequoia.viewport.protectionDecision")
     }
 
     /// Minimalist Sequoia card shown when a tab is preserved after site-data clearing without auto-reconnecting (A81).
@@ -367,6 +524,18 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
 
     // MARK: - Active Chrome Switcher
 
+    private var chromeOpenMusicAction: (() -> Void)? {
+        guard musicController != nil else { return nil }
+        return { toggleMusicPlayer() }
+    }
+
+    private var commandOpenMusicAction: (() -> Void)? {
+        if musicController != nil {
+            return { toggleMusicPlayer() }
+        }
+        return onToggleMusic
+    }
+
     @ViewBuilder
     private func activeChromeOverlay(availableWidth: CGFloat) -> some View {
         switch settings.tabArchitecture {
@@ -378,7 +547,9 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                 onNewTab: handleNewTabAction,
                 onOpenCommandBar: openCommandPaletteInPlace,
                 onOpenSettings: openSettingsSheet,
-                onOpenDownloads: openDownloadsPopover
+                onOpenDownloads: openDownloadsPopover,
+                musicController: musicController,
+                onOpenMusic: chromeOpenMusicAction
             )
 
         case .compactTop:
@@ -390,7 +561,9 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                 onNewTab: handleNewTabAction,
                 onOpenCommandBar: openCommandPaletteInPlace,
                 onOpenSettings: openSettingsSheet,
-                onOpenDownloads: openDownloadsPopover
+                onOpenDownloads: openDownloadsPopover,
+                musicController: musicController,
+                onOpenMusic: chromeOpenMusicAction
             )
 
         case .classicTop:
@@ -402,7 +575,9 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                 onNewTab: handleNewTabAction,
                 onOpenCommandBar: openCommandPaletteInPlace,
                 onOpenSettings: openSettingsSheet,
-                onOpenDownloads: openDownloadsPopover
+                onOpenDownloads: openDownloadsPopover,
+                musicController: musicController,
+                onOpenMusic: chromeOpenMusicAction
             )
         }
     }
@@ -636,6 +811,7 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
             isSettingsPresented = false
             isDownloadsPresented = false
             isBookmarksPresented = false
+            isMusicPresented = false
             isCommandPalettePresented = true
         }
     }
@@ -645,6 +821,7 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
         isSettingsPresented = false
         isDownloadsPresented = false
         isBookmarksPresented = false
+        isMusicPresented = false
         isCommandPalettePresented = true
     }
 
@@ -652,6 +829,7 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
         isCommandPalettePresented = false
         isDownloadsPresented = false
         isBookmarksPresented = false
+        isMusicPresented = false
         isSettingsPresented = true
     }
 
@@ -659,7 +837,20 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
         isCommandPalettePresented = false
         isSettingsPresented = false
         isBookmarksPresented = false
+        isMusicPresented = false
         isDownloadsPresented.toggle()
+    }
+
+    private func toggleMusicPlayer() {
+        isCommandPalettePresented = false
+        isSettingsPresented = false
+        isDownloadsPresented = false
+        isBookmarksPresented = false
+        if let onToggleMusic {
+            onToggleMusic()
+        } else {
+            isMusicPresented.toggle()
+        }
     }
 }
 
@@ -671,6 +862,9 @@ public extension BrowserShellView where ExtraOverlay == EmptyView {
         isSettingsPresented: Binding<Bool>,
         isDownloadsPresented: Binding<Bool> = .constant(false),
         isBookmarksPresented: Binding<Bool> = .constant(false),
+        musicController: MusicController? = nil,
+        isMusicPresented: Binding<Bool> = .constant(false),
+        onToggleMusic: (() -> Void)? = nil,
         addressFocusRequestID: UUID,
         fixedClockDate: Date? = nil,
         onBookmarkCurrentTab: (() -> Void)? = nil
@@ -682,6 +876,9 @@ public extension BrowserShellView where ExtraOverlay == EmptyView {
             isSettingsPresented: isSettingsPresented,
             isDownloadsPresented: isDownloadsPresented,
             isBookmarksPresented: isBookmarksPresented,
+            musicController: musicController,
+            isMusicPresented: isMusicPresented,
+            onToggleMusic: onToggleMusic,
             addressFocusRequestID: addressFocusRequestID,
             fixedClockDate: fixedClockDate,
             onBookmarkCurrentTab: onBookmarkCurrentTab,

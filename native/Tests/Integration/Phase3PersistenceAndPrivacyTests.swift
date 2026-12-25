@@ -60,6 +60,10 @@ private actor ProxyStorageDouble: BrowserStorageManaging {
     private var failSaveStartFavorites: Bool = false
     private var failCloseStorage: Bool = false
     private var closeStorageDelayMs: UInt64 = 0
+    private var closeStorageCallCountValue: Int = 0
+    private var inFlightCloseCount: Int = 0
+    private var activeCloseSleepTasks: [UUID: Task<Void, Never>] = [:]
+    private var closeDrainWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(underlying: BrowserStorageManaging) {
         self.underlying = underlying
@@ -101,6 +105,36 @@ private actor ProxyStorageDouble: BrowserStorageManaging {
         closeStorageDelayMs = milliseconds
     }
 
+    var closeStorageCallCount: Int {
+        closeStorageCallCountValue
+    }
+
+    func releaseAndDrainInFlightCloseStorage() async {
+        closeStorageDelayMs = 0
+        failCloseStorage = false
+        let tasks = Array(activeCloseSleepTasks.values)
+        activeCloseSleepTasks.removeAll()
+        for task in tasks {
+            task.cancel()
+        }
+        if inFlightCloseCount > 0 {
+            await withCheckedContinuation { continuation in
+                closeDrainWaiters.append(continuation)
+            }
+        }
+    }
+
+    func resetAllFaultsForTeardown() async {
+        initializeDelayMs = 0
+        writeDelayMs = 0
+        failLoadSessionSnapshot = false
+        failSaveSessionSnapshot = false
+        failListBookmarks = false
+        failUpsertBookmark = false
+        failSaveStartFavorites = false
+        await releaseAndDrainInFlightCloseStorage()
+    }
+
     var recoveryNotice: DatabaseRecoveryNotice? {
         get async { await underlying.recoveryNotice }
     }
@@ -124,8 +158,27 @@ private actor ProxyStorageDouble: BrowserStorageManaging {
     }
 
     func closeStorage() async throws {
-        if closeStorageDelayMs > 0 {
-            try await Task.sleep(for: .milliseconds(closeStorageDelayMs))
+        closeStorageCallCountValue += 1
+        inFlightCloseCount += 1
+        defer {
+            inFlightCloseCount -= 1
+            if inFlightCloseCount == 0 {
+                let waiters = closeDrainWaiters
+                closeDrainWaiters.removeAll()
+                for waiter in waiters {
+                    waiter.resume()
+                }
+            }
+        }
+        let delayMs = closeStorageDelayMs
+        if delayMs > 0 {
+            let sleepID = UUID()
+            let sleepTask = Task.detached {
+                _ = try? await Task.sleep(for: .milliseconds(delayMs))
+            }
+            activeCloseSleepTasks[sleepID] = sleepTask
+            await sleepTask.value
+            activeCloseSleepTasks.removeValue(forKey: sleepID)
         }
         if failCloseStorage {
             throw StorageRuntimeError.unavailable("Simulated closeStorage failure")
@@ -274,6 +327,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
     private var activeEngines: [BrowserEngine] = []
     private var trackedDatabases: [BrowserDatabase] = []
     private var trackedManagedStorages: [ManagedBrowserStorage] = []
+    private var trackedProxies: [ProxyStorageDouble] = []
     private var disposableSpaceIDs: [UUID] = []
     private var temporaryDirectories: [URL] = []
     private var isolatedPrefStores: [PreferencesStore] = []
@@ -285,6 +339,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         activeEngines = []
         trackedDatabases = []
         trackedManagedStorages = []
+        trackedProxies = []
         disposableSpaceIDs = []
         temporaryDirectories = []
         isolatedPrefStores = []
@@ -312,6 +367,13 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         testWindow = nil
         containerView = nil
 
+        // Step 1.5: Reset any injected proxy faults/delays and drain in-flight delayed close operations.
+        var proxiesToDrain = trackedProxies
+        trackedProxies.removeAll()
+        for proxy in proxiesToDrain {
+            await proxy.resetAllFaultsForTeardown()
+        }
+
         // Step 2: Stop operations, drain persistence, tear down WebViews, close engine storage,
         // and remove tracked persistent stores.
         var enginesToTeardown = activeEngines
@@ -332,13 +394,13 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         disposableSpaceIDs.removeAll()
 
         // Step 4: Explicitly close every tracked ManagedBrowserStorage and BrowserDatabase.
-        let managedToClose = trackedManagedStorages
+        var managedToClose = trackedManagedStorages
         trackedManagedStorages.removeAll()
         for managed in managedToClose {
             try? await managed.closeStorage()
         }
 
-        let databasesToClose = trackedDatabases
+        var databasesToClose = trackedDatabases
         trackedDatabases.removeAll()
         for db in databasesToClose {
             try? await db.closeStorage()
@@ -346,6 +408,9 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
 
         // Step 5: Release all strong references and isolated preference files.
         enginesToTeardown.removeAll()
+        proxiesToDrain.removeAll()
+        managedToClose.removeAll()
+        databasesToClose.removeAll()
         for prefs in isolatedPrefStores {
             prefs.removeIsolatedSuite()
         }
@@ -1861,7 +1926,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
 
         // Open real DB behind proxy failing loadSessionSnapshot() on first attempt.
         let realDB = try makeTrackedDatabase(at: dbURL)
-        let proxy = ProxyStorageDouble(underlying: realDB)
+        let proxy = makeTrackedProxy(underlying: realDB)
         await proxy.setFailLoadSessionSnapshot(true)
 
         let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: engID, storage: proxy)
@@ -1929,7 +1994,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
 
         // Wrap DB with a 150ms startup initialization delay.
         let realDB = try makeTrackedDatabase(at: dbURL)
-        let delayedProxy = ProxyStorageDouble(underlying: realDB)
+        let delayedProxy = makeTrackedProxy(underlying: realDB)
         await delayedProxy.setInitializeDelay(milliseconds: 150)
 
         let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: engID, storage: delayedProxy)
@@ -1962,7 +2027,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         let tempRoot = try makeTempDirectory(prefix: "p3-a71-target-lock")
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
         let realDB = try makeTrackedDatabase(at: dbURL)
-        let proxy = ProxyStorageDouble(underlying: realDB)
+        let proxy = makeTrackedProxy(underlying: realDB)
 
         let spaces = BrowserSpace.makeDisposableTestSeeds()
         let engID = spaces[0].id
@@ -2020,7 +2085,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         let tempRoot = try makeTempDirectory(prefix: "p3-a72-partial")
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
         let realDB = try makeTrackedDatabase(at: dbURL)
-        let proxy = ProxyStorageDouble(underlying: realDB)
+        let proxy = makeTrackedProxy(underlying: realDB)
 
         let spaces = BrowserSpace.makeDisposableTestSeeds()
         let engID = spaces[0].id
@@ -2117,12 +2182,39 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         let reopenedReading = engine.reopenClosedTab()
         XCTAssertEqual(reopenedReading?.url, pageBURL)
 
-        // Re-seed closed tabs in all 3 Spaces, then clear all Spaces' history -> all 3 undo stacks clear.
+        // Re-seed closed tabs in all 3 Spaces, verify single-Space saved-tabs clear preserves
+        // other Spaces' undo stacks (A82), then verify all-Space history clear clears every Space (A78).
         for sid in [engID, designID, readingID] {
             let extra = engine.openNewTab(in: .space(sid), url: pageBURL, activate: false)
             engine.closeTab(id: extra.id)
             XCTAssertTrue(engine.tabStore.canReopenClosedTab(inSpace: sid))
         }
+
+        let designSavedTabsScope = DataClearingScope(
+            clearHistory: false,
+            clearSiteData: false,
+            clearDownloads: false,
+            clearBookmarksAndFavorites: false,
+            clearSavedTabsAndPins: true
+        )
+        let designSavedTabsClear = await engine.clearCurrentSpaceData(spaceID: designID, scope: designSavedTabsScope)
+        XCTAssertEqual(designSavedTabsClear.outcome, .completeSuccess)
+        XCTAssertFalse(
+            engine.tabStore.canReopenClosedTab(inSpace: designID),
+            "Single-Space saved-tabs clear must drop target Space closed tabs"
+        )
+        XCTAssertTrue(
+            engine.tabStore.canReopenClosedTab(inSpace: engID),
+            "Single-Space saved-tabs clear must preserve Engineering undo history (A82)"
+        )
+        XCTAssertTrue(
+            engine.tabStore.canReopenClosedTab(inSpace: readingID),
+            "Single-Space saved-tabs clear must preserve Reading undo history (A82)"
+        )
+
+        let extraDesign = engine.openNewTab(in: .space(designID), url: pageBURL, activate: false)
+        engine.closeTab(id: extraDesign.id)
+        XCTAssertTrue(engine.tabStore.canReopenClosedTab(inSpace: designID))
 
         let allHistoryResult = await engine.clearAllBrowsingData(scope: historyOnlyScope)
         XCTAssertEqual(allHistoryResult.outcome, .completeSuccess)
@@ -2164,7 +2256,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         openerView.configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
 
         let beforePopupIDs = Set(engine.tabs.map(\.id))
-        _ = try await openerView.evaluateJavaScript("window.open('', 'a79_blank', 'width=400,height=400')")
+        _ = try await openerView.evaluateJavaScript("void window.open('', 'a79_blank', 'width=400,height=400'); true")
         try await waitUntil(timeout: 5.0, description: "blank popup created") {
             engine.tabs.contains(where: { !beforePopupIDs.contains($0.id) })
         }
@@ -2192,7 +2284,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         let tempRoot = try makeTempDirectory(prefix: "p3-a80-term-retry")
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
         let realDB = try makeTrackedDatabase(at: dbURL)
-        let proxy = ProxyStorageDouble(underlying: realDB)
+        let proxy = makeTrackedProxy(underlying: realDB)
 
         let spaces = BrowserSpace.makeDisposableTestSeeds()
         let engID = spaces[0].id
@@ -2333,26 +2425,29 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         // Subcase A: closeStorage() throws -> closeStorageForTermination reports `.failed`.
         let tempRootA = try makeTempDirectory(prefix: "p3-a84-close-fail")
         let dbA = try makeTrackedDatabase(at: tempRootA.appendingPathComponent("sequoia.sqlite"))
-        let failProxy = ProxyStorageDouble(underlying: dbA)
+        let failProxy = makeTrackedProxy(underlying: dbA)
         await failProxy.setFailCloseStorage(true)
 
-        let engineA = makeDisposableEngine(spaces: BrowserSpace.makeDisposableTestSeeds(), storage: failProxy)
+        let seedsA = BrowserSpace.makeDisposableTestSeeds()
+        let engineA = makeDisposableEngine(spaces: seedsA, activeSpaceID: seedsA[0].id, storage: failProxy)
         let failReport = await engineA.closeStorageForTermination(timeoutSeconds: 0.5)
         if case .failed = failReport.outcome {
             // Expected explicit close error.
         } else {
             XCTFail("Expected .failed closeStorageForTermination outcome, got \(failReport.outcome)")
         }
-        // Reset proxy failure so tearDown cleanly closes underlying dbA without vnode warnings.
+        // Reset proxy failure and explicitly close dbA before tearDown removes tempRootA.
         await failProxy.setFailCloseStorage(false)
+        try await failProxy.closeStorage()
 
         // Subcase B: closeStorage() sleeps longer than timeout -> reports `.timedOut` promptly without hanging.
         let tempRootB = try makeTempDirectory(prefix: "p3-a84-close-timeout")
         let dbB = try makeTrackedDatabase(at: tempRootB.appendingPathComponent("sequoia.sqlite"))
-        let slowProxy = ProxyStorageDouble(underlying: dbB)
+        let slowProxy = makeTrackedProxy(underlying: dbB)
         await slowProxy.setCloseStorageDelay(milliseconds: 2_000)
 
-        let engineB = makeDisposableEngine(spaces: BrowserSpace.makeDisposableTestSeeds(), storage: slowProxy)
+        let seedsB = BrowserSpace.makeDisposableTestSeeds()
+        let engineB = makeDisposableEngine(spaces: seedsB, activeSpaceID: seedsB[0].id, storage: slowProxy)
         let start = ContinuousClock.now
         let timeoutReport = await engineB.closeStorageForTermination(timeoutSeconds: 0.25)
         let elapsed = start.duration(to: .now)
@@ -2365,11 +2460,22 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         }
         XCTAssertLessThan(elapsedSeconds, 1.5, "closeStorageForTermination must stay bounded and never hang")
 
-        // Reset delay so tearDown cleanly closes underlying dbB without vnode warnings.
-        await slowProxy.setCloseStorageDelay(milliseconds: 0)
+        // Ensure the in-flight delayed closeStorage() task has entered, been released, and finished
+        // closing dbB completely before tearDown removes tempRootB (zero SQLite vnode warnings).
+        try await waitUntilAsync(timeout: 1.0, description: "in-flight delayed closeStorage entered proxy") {
+            await slowProxy.closeStorageCallCount >= 1
+        }
+        await slowProxy.releaseAndDrainInFlightCloseStorage()
+        try await dbB.closeStorage()
     }
 
     // MARK: - Helpers
+
+    private func makeTrackedProxy(underlying: BrowserStorageManaging) -> ProxyStorageDouble {
+        let proxy = ProxyStorageDouble(underlying: underlying)
+        trackedProxies.append(proxy)
+        return proxy
+    }
 
     private func makeTrackedDatabase(at url: URL) throws -> BrowserDatabase {
         let db = try BrowserDatabase(databaseURL: url)

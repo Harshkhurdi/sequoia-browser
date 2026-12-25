@@ -341,8 +341,14 @@ public struct AddressBarView: View {
 
     public var body: some View {
         ZStack(alignment: .bottomLeading) {
-            HStack(spacing: 6) {
+            HStack(spacing: compact ? 5 : 6) {
                 leadingStatusIcon
+
+                ShieldIndicatorButton(
+                    engine: engine,
+                    isDark: isDark,
+                    compact: compact
+                )
 
                 SequoiaAddressTextField(
                     activeTabID: activeTab.id,
@@ -693,7 +699,10 @@ public struct SpaceSwitcherDotsView: View {
     public let isDark: Bool
     public let hitTargetSize: CGFloat
     public let spacing: CGFloat
+    public let canDeleteSpace: Bool
     public let onSelectSpace: (UUID) -> Void
+    public let onManageSpaces: (() -> Void)?
+    public let onRequestDeleteSpace: ((BrowserSpace) -> Void)?
 
     @State private var hoveredSpaceID: UUID?
 
@@ -703,14 +712,20 @@ public struct SpaceSwitcherDotsView: View {
         isDark: Bool,
         hitTargetSize: CGFloat = 20,
         spacing: CGFloat = 4,
-        onSelectSpace: @escaping (UUID) -> Void
+        canDeleteSpace: Bool = false,
+        onSelectSpace: @escaping (UUID) -> Void,
+        onManageSpaces: (() -> Void)? = nil,
+        onRequestDeleteSpace: ((BrowserSpace) -> Void)? = nil
     ) {
         self.spaces = spaces
         self.activeSpaceID = activeSpaceID
         self.isDark = isDark
         self.hitTargetSize = hitTargetSize
         self.spacing = spacing
+        self.canDeleteSpace = canDeleteSpace
         self.onSelectSpace = onSelectSpace
+        self.onManageSpaces = onManageSpaces
+        self.onRequestDeleteSpace = onRequestDeleteSpace
     }
 
     public var body: some View {
@@ -741,6 +756,22 @@ public struct SpaceSwitcherDotsView: View {
                 .buttonStyle(.plain)
                 .onHover { hovering in
                     hoveredSpaceID = hovering ? space.id : nil
+                }
+                .contextMenu {
+                    Button("Switch to \(space.name)") {
+                        onSelectSpace(space.id)
+                    }
+                    if let onManageSpaces {
+                        Button("Manage Spaces…") {
+                            onManageSpaces()
+                        }
+                    }
+                    if canDeleteSpace, let onRequestDeleteSpace {
+                        Divider()
+                        Button("Delete \"\(space.name)\"…", role: .destructive) {
+                            onRequestDeleteSpace(space)
+                        }
+                    }
                 }
                 .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: isSelected)
                 .help("\(space.name) Space")

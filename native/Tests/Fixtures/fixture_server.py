@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import math
 import os
 import signal
 import struct
@@ -104,7 +105,54 @@ def build_silent_wav_bytes(duration_seconds: float = 2.0, sample_rate: int = 800
     return header + (b"\x80" * data_size)
 
 
+def build_sample_sine_wav_bytes(
+    duration_seconds: float = 2.0,
+    sample_rate: int = 8000,
+    frequency_hz: float = 440.0,
+) -> bytes:
+    """Builds a valid 16-bit mono PCM WAV with a 440 Hz sine wave (zero external dependencies)."""
+    num_samples = int(duration_seconds * sample_rate)
+    num_channels = 1
+    bits_per_sample = 16
+    byte_rate = sample_rate * num_channels * (bits_per_sample // 8)
+    block_align = num_channels * (bits_per_sample // 8)
+    data_size = num_samples * block_align
+    riff_size = 36 + data_size
+
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        riff_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,  # PCM
+        num_channels,
+        sample_rate,
+        byte_rate,
+        block_align,
+        bits_per_sample,
+        b"data",
+        data_size,
+    )
+    two_pi_f = 2.0 * math.pi * frequency_hz / float(sample_rate)
+    samples = bytearray(data_size)
+    for idx in range(num_samples):
+        sample = int(6000.0 * math.sin(two_pi_f * idx))
+        struct.pack_into("<h", samples, idx * 2, sample)
+    return header + bytes(samples)
+
+
 SILENT_WAV_BYTES = build_silent_wav_bytes()
+SAMPLE_SINE_WAV_BYTES = build_sample_sine_wav_bytes()
+
+# Minimal valid 1x1 transparent RGBA PNG (68 bytes, verified CRC32).
+ONE_BY_ONE_PNG_BYTES = (
+    b"\x89PNG\r\n\x1a\n"
+    b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+    b"\x00\x00\x00\x0bIDATx\x9cc`\x00\x02\x00\x00\x05\x00\x01z^\xab?"
+    b"\x00\x00\x00\x00IEND\xaeB`\x82"
+)
 
 
 class OriginState:
@@ -115,6 +163,15 @@ class OriginState:
         self._total_requests: int = 0
         self._post_submissions: int = 0
         self._load_sequence: int = 0
+        self._registered_media: dict[str, bytes] = {}
+
+    def register_media(self, name: str, data: bytes) -> None:
+        with self._lock:
+            self._registered_media[name] = data
+
+    def registered_media(self, name: str) -> bytes | None:
+        with self._lock:
+            return self._registered_media.get(name)
 
     def record_request(self, method: str, raw_path: str) -> tuple[int, int, str, int]:
         with self._lock:
@@ -199,6 +256,7 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
 
         query_params = urllib.parse.parse_qs(raw_query, keep_blank_values=True)
 
+        body_bytes = b""
         body_str = ""
         content_length_raw = self.headers.get("Content-Length")
         if content_length_raw:
@@ -213,6 +271,27 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
         state = self.server.origin_state
 
         # Control endpoints do not pollute page request counters.
+        if raw_path.startswith("/__register-media/") and method == "POST":
+            media_name = raw_path[len("/__register-media/") :]
+            if media_name not in ("sample-16x9.mp4", "sample-9x16.mp4"):
+                payload = json.dumps({"ok": False, "error": "unsupported media key"}).encode("utf-8")
+                self._send_bytes(
+                    400,
+                    payload,
+                    content_type="application/json; charset=utf-8",
+                    head_only=False,
+                )
+                return
+            state.register_media(media_name, body_bytes)
+            payload = json.dumps({"ok": True, "bytes": len(body_bytes)}).encode("utf-8")
+            self._send_bytes(
+                200,
+                payload,
+                content_type="application/json; charset=utf-8",
+                head_only=False,
+            )
+            return
+
         if raw_path == "/__stats":
             payload = json.dumps(state.stats()).encode("utf-8")
             self._send_bytes(
@@ -580,7 +659,7 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        # A49 — Phase 4 Prep Fixture (Unsolicited Sign-In Prompt vs Intentional Login)
+        # A49 & Phase 4 — Unsolicited Sign-In Prompt vs Intentional Login
         if raw_path == "/auth/prompt-vs-button":
             idp_origin = validate_loopback_origin(query_params.get("idpOrigin", [None])[0])
             self._send_html(
@@ -592,6 +671,186 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
         if raw_path == "/auth/unsolicited-prompt-frame":
             self._send_html(
                 self._render_unsolicited_prompt_frame(label, load_id),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/auth/intentional-login":
+            self._send_bytes(
+                200,
+                b'{"ok":true}',
+                content_type="application/json; charset=utf-8",
+                head_only=head_only,
+            )
+            return
+
+        # MARK: Phase 4 Content Blocking & Redirect Fixtures
+
+        if raw_path in ("/blocked-tracker/pixel.png", "/allowed/image.png"):
+            self._send_bytes(
+                200,
+                ONE_BY_ONE_PNG_BYTES,
+                content_type="image/png",
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/ads/blocked-banner.js":
+            self._send_bytes(
+                200,
+                b"window.__sequoiaBlockedBannerLoaded = true;\n",
+                content_type="application/javascript; charset=utf-8",
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/tracker/unsolicited-auth-prompt.js":
+            self._send_bytes(
+                200,
+                b"window.__unsolicitedPromptLoaded = true;\n",
+                content_type="application/javascript; charset=utf-8",
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/phase4/blocking-page":
+            self._send_html(
+                self._render_phase4_blocking_page(label, path_count, load_id),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/phase4/redirect-to-other":
+            raw_target_param = query_params.get("target", [None])[0]
+            destination = validate_safe_redirect(raw_target_param) or "/phase4/blocking-page"
+            self._send_redirect(302, destination, head_only=head_only)
+            return
+
+        # MARK: Phase 5 Media Bridge & Hibernation Fixtures
+
+        if raw_path == "/media/sample.wav":
+            self._send_wav_with_range(SAMPLE_SINE_WAV_BYTES, head_only=head_only)
+            return
+
+        if raw_path == "/phase5/audio-page":
+            custom_title = query_params.get("title", ["Sequoia Fixture Track"])[0] or "Sequoia Fixture Track"
+            self._send_html(
+                self._render_phase5_audio_page(
+                    label=label,
+                    title=custom_title,
+                    path_count=path_count,
+                    load_id=load_id,
+                    show_controls=True,
+                ),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/phase5/private-audio-page":
+            self._send_html(
+                self._render_phase5_audio_page(
+                    label=label,
+                    title="CANARY_PRIVATE_MEDIA_773",
+                    path_count=path_count,
+                    load_id=load_id,
+                    show_controls=False,
+                ),
+                head_only=head_only,
+            )
+            return
+
+        # MARK: Phase 5.1 Automatic Floating Video Fixtures
+
+        if raw_path in ("/media/sample-16x9.mp4", "/media/sample-9x16.mp4"):
+            media_name = raw_path[len("/media/") :]
+            media_data = state.registered_media(media_name)
+            if media_data is None:
+                self._send_bytes(
+                    404,
+                    b"Video fixture not registered",
+                    content_type="text/plain; charset=utf-8",
+                    head_only=head_only,
+                )
+                return
+            self._send_media_with_range(media_data, content_type="video/mp4", head_only=head_only)
+            return
+
+        if raw_path == "/phase51/youtube-watch":
+            is_portrait = query_params.get("portrait", ["0"])[0] == "1"
+            autoplay_preview = query_params.get("autoplayPreview", ["0"])[0] == "1"
+            raw_video = query_params.get("video", [None])[0]
+            video_src = (
+                validate_safe_redirect(raw_video)
+                if raw_video
+                else ("/media/sample-9x16.mp4" if is_portrait else "/media/sample-16x9.mp4")
+            ) or "/media/sample-16x9.mp4"
+            custom_title = query_params.get("title", ["Sequoia YouTube Fixture Video"])[0] or "Sequoia YouTube Fixture Video"
+            self._send_html(
+                self._render_phase51_youtube_watch(
+                    label=label,
+                    title=custom_title,
+                    video_src=video_src,
+                    is_portrait=is_portrait,
+                    autoplay_preview=autoplay_preview,
+                    path_count=path_count,
+                    load_id=load_id,
+                    is_live=False,
+                ),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/phase51/live-video":
+            video_src = validate_safe_redirect(query_params.get("video", [None])[0]) or "/media/sample-16x9.mp4"
+            custom_title = query_params.get("title", ["Sequoia Live Stream Fixture"])[0] or "Sequoia Live Stream Fixture"
+            self._send_html(
+                self._render_phase51_youtube_watch(
+                    label=label,
+                    title=custom_title,
+                    video_src=video_src,
+                    is_portrait=False,
+                    autoplay_preview=False,
+                    path_count=path_count,
+                    load_id=load_id,
+                    is_live=True,
+                ),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/phase51/html5-video":
+            is_portrait = query_params.get("portrait", ["0"])[0] == "1"
+            raw_video = query_params.get("video", [None])[0]
+            video_src = (
+                validate_safe_redirect(raw_video)
+                if raw_video
+                else ("/media/sample-9x16.mp4" if is_portrait else "/media/sample-16x9.mp4")
+            ) or "/media/sample-16x9.mp4"
+            custom_title = query_params.get("title", ["Sequoia Generic HTML5 Video"])[0] or "Sequoia Generic HTML5 Video"
+            self._send_html(
+                self._render_phase51_html5_video(
+                    label=label,
+                    title=custom_title,
+                    video_src=video_src,
+                    is_portrait=is_portrait,
+                    path_count=path_count,
+                    load_id=load_id,
+                ),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/phase51/decorative-preview":
+            mode = query_params.get("mode", ["tiny"])[0] or "tiny"
+            video_src = validate_safe_redirect(query_params.get("video", [None])[0]) or "/media/sample-16x9.mp4"
+            self._send_html(
+                self._render_phase51_decorative_preview(
+                    label=label,
+                    mode=mode,
+                    video_src=video_src,
+                    path_count=path_count,
+                    load_id=load_id,
+                ),
                 head_only=head_only,
             )
             return
@@ -669,8 +928,10 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
 
-    def _send_wav_with_range(self, head_only: bool) -> None:
-        data = SILENT_WAV_BYTES
+    def _send_wav_with_range(self, data: bytes = SILENT_WAV_BYTES, head_only: bool = False) -> None:
+        self._send_media_with_range(data, content_type="audio/wav", head_only=head_only)
+
+    def _send_media_with_range(self, data: bytes, content_type: str, head_only: bool = False) -> None:
         total = len(data)
         range_header = self.headers.get("Range")
         if range_header and range_header.startswith("bytes="):
@@ -687,7 +948,7 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
             self._send_bytes(
                 206,
                 chunk,
-                content_type="audio/wav",
+                content_type=content_type,
                 extra_headers=[
                     ("Accept-Ranges", "bytes"),
                     ("Content-Range", f"bytes {start}-{end}/{total}"),
@@ -699,7 +960,7 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
         self._send_bytes(
             200,
             data,
-            content_type="audio/wav",
+            content_type=content_type,
             extra_headers=[("Accept-Ranges", "bytes")],
             head_only=head_only,
         )
@@ -763,6 +1024,8 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
       <li><a href="/auth/session-check">Auth Session Check</a></li>
       <li><a href="/media-continuity">Media Continuity</a></li>
       <li><a href="/auth/prompt-vs-button">Prompt vs Button</a></li>
+      <li><a href="/phase4/blocking-page">Phase 4 Blocking Page</a></li>
+      <li><a href="/phase5/audio-page">Phase 5 Audio Page</a></li>
     </ul>
   </nav>
 </body>
@@ -1553,6 +1816,37 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
   <p>
     <a id="intentional-signin-btn" data-intentional-signin="true" href="{html.escape(login_href)}">Sign in with Synthetic Provider</a>
   </p>
+  <p>
+    <button id="signin-btn" type="button" data-intentional-signin="true" onclick="window.__intentionalLoginTriggered = true; fetch('/auth/intentional-login').then(function () {{ window.__intentionalLoginDone = true; }});">Sign in with Google</button>
+  </p>
+  <script src="/tracker/unsolicited-auth-prompt.js"></script>
+</body>
+</html>
+"""
+
+    def _render_phase4_blocking_page(self, label: str, path_count: int, load_id: str) -> str:
+        esc_label = html.escape(label)
+        esc_load = html.escape(load_id)
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Phase 4 Blocking Fixture</title>
+</head>
+<body data-server-label="{esc_label}">
+  <h1>Phase 4 Blocking Fixture</h1>
+  <p>Server: <span id="server-label">{esc_label}</span></p>
+  <p>Request count: <span id="request-count">{path_count}</span></p>
+  <p>Load ID: <span id="load-id">{esc_load}</span></p>
+  <img id="allowed-img" src="/allowed/image.png" alt="Allowed pixel" />
+  <img id="blocked-img" src="/blocked-tracker/pixel.png" alt="Blocked tracker pixel" />
+  <div id="cosmetic-ad" class="sequoia-test-ad-box" style="width:120px;height:40px;">Ad Box</div>
+  <script src="/ads/blocked-banner.js"></script>
+  <script>
+    window.addEventListener('load', function () {{
+      window.__blockingPageReady = true;
+    }});
+  </script>
 </body>
 </html>
 """
@@ -1566,6 +1860,259 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
 </head>
 <body data-server-label="{html.escape(label)}" data-unsolicited-signin-prompt="true">
   <p id="prompt-frame-text">Synthetic unsolicited one-tap prompt ({html.escape(load_id)})</p>
+</body>
+</html>
+"""
+
+    def _render_phase5_audio_page(
+        self,
+        label: str,
+        title: str,
+        path_count: int,
+        load_id: str,
+        show_controls: bool,
+    ) -> str:
+        esc_label = html.escape(label)
+        esc_title = html.escape(title)
+        esc_load = html.escape(load_id)
+        controls_attr = " controls" if show_controls else ""
+        load_token = f"p5-audio-{load_id}"
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{esc_title}</title>
+</head>
+<body data-server-label="{esc_label}">
+  <h1>{esc_title}</h1>
+  <p>Server: <span id="server-label">{esc_label}</span></p>
+  <p>Request count: <span id="request-count">{path_count}</span></p>
+  <p>Load ID: <span id="load-id">{esc_load}</span></p>
+  <audio id="player" src="/media/sample.wav" loop preload="auto"{controls_attr}></audio>
+  <script>
+    window.__loadToken = {json_for_script(load_token)};
+    window.isMediaBridgeIsolatedFromPageWorld = function () {{
+      return typeof window.__sequoiaMediaBridgeControl === 'undefined';
+    }};
+    window.startTestAudio = function (options) {{
+      const p = document.getElementById('player');
+      if (!p) return Promise.resolve(false);
+      const unmuted = Boolean(options && options.unmuted === true);
+      p.volume = unmuted ? 0.01 : 0.25;
+      p.muted = !unmuted;
+      return p.play().then(function () {{ return true; }}).catch(function () {{ return false; }});
+    }};
+    window.pauseTestAudio = function () {{
+      const p = document.getElementById('player');
+      if (p) p.pause();
+      return true;
+    }};
+  </script>
+</body>
+</html>
+"""
+
+    def _render_phase51_youtube_watch(
+        self,
+        label: str,
+        title: str,
+        video_src: str,
+        is_portrait: bool,
+        autoplay_preview: bool,
+        path_count: int,
+        load_id: str,
+        is_live: bool,
+    ) -> str:
+        esc_label = html.escape(label)
+        esc_title = html.escape(title)
+        esc_src = html.escape(video_src)
+        esc_load = html.escape(load_id)
+        width = 360 if is_portrait else 640
+        height = 640 if is_portrait else 360
+        load_token = f"p51-yt-{load_id}"
+        live_class = " html5-video-player ytp-live" if is_live else " html5-video-player"
+        live_badge = '<span class="ytp-live-badge">LIVE</span>' if is_live else ""
+        preview_markup = ""
+        if autoplay_preview:
+            preview_markup = f"""
+  <aside id="sidebar-previews">
+    <div class="ytd-moving-thumbnail-renderer">
+      <video id="preview-video" src="{esc_src}" muted autoplay loop playsinline width="120" height="68" style="width:120px;height:68px;"></video>
+    </div>
+  </aside>"""
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{esc_title}</title>
+</head>
+<body data-server-label="{esc_label}">
+  <h1 id="video-title-heading">{esc_title}</h1>
+  <p>Server: <span id="server-label">{esc_label}</span></p>
+  <p>Request count: <span id="request-count">{path_count}</span></p>
+  <p>Load ID: <span id="load-id">{esc_load}</span></p>
+  <div id="movie_player" class="{live_class.strip()}">
+    {live_badge}
+    <video id="primary-video" class="html5-main-video" src="{esc_src}" loop controls playsinline preload="auto" width="{width}" height="{height}" style="width:{width}px;height:{height}px;"></video>
+  </div>{preview_markup}
+  <script>
+    window.__loadToken = {json_for_script(load_token)};
+    window.startPrimaryVideo = function (options) {{
+      const v = document.getElementById('primary-video');
+      if (!v) return Promise.resolve(false);
+      const muted = Boolean(options && options.muted === true);
+      v.currentTime = 0;
+      v.volume = muted ? 0.25 : 0.01;
+      v.muted = muted;
+      return v.play().then(function () {{ return true; }}).catch(function () {{ return false; }});
+    }};
+    window.pausePrimaryVideo = function () {{
+      const v = document.getElementById('primary-video');
+      if (v) v.pause();
+      return true;
+    }};
+    window.triggerYouTubeSPANavigation = function (newTitle, newVideoSrc) {{
+      document.title = newTitle;
+      const heading = document.getElementById('video-title-heading');
+      if (heading) heading.textContent = newTitle;
+      const v = document.getElementById('primary-video');
+      if (v && newVideoSrc && v.getAttribute('src') !== newVideoSrc) {{
+        v.setAttribute('src', newVideoSrc);
+        v.load();
+      }}
+      if (v && v.paused) {{
+        v.play().catch(function () {{}});
+      }}
+      document.dispatchEvent(new CustomEvent('yt-navigate-finish'));
+      return true;
+    }};
+    window.getVideoState = function () {{
+      const v = document.getElementById('primary-video');
+      return {{
+        paused: v ? v.paused : true,
+        muted: v ? v.muted : true,
+        volume: v ? v.volume : 0,
+        currentTime: v ? v.currentTime : 0,
+        duration: v && Number.isFinite(v.duration) ? v.duration : 0,
+        videoWidth: v ? v.videoWidth : 0,
+        videoHeight: v ? v.videoHeight : 0,
+        floatingAttr: Boolean(document.querySelector('[data-sequoia-floating-target="1"]')),
+        hasFloatingStyle: Boolean(document.getElementById('sequoia-floating-video-style'))
+      }};
+    }};
+  </script>
+</body>
+</html>
+"""
+
+    def _render_phase51_html5_video(
+        self,
+        label: str,
+        title: str,
+        video_src: str,
+        is_portrait: bool,
+        path_count: int,
+        load_id: str,
+    ) -> str:
+        esc_label = html.escape(label)
+        esc_title = html.escape(title)
+        esc_src = html.escape(video_src)
+        esc_load = html.escape(load_id)
+        width = 360 if is_portrait else 640
+        height = 640 if is_portrait else 360
+        load_token = f"p51-html5-{load_id}"
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{esc_title}</title>
+</head>
+<body data-server-label="{esc_label}">
+  <h1>{esc_title}</h1>
+  <p>Request count: <span id="request-count">{path_count}</span></p>
+  <p>Load ID: <span id="load-id">{esc_load}</span></p>
+  <video id="v" src="{esc_src}" loop controls playsinline preload="auto" width="{width}" height="{height}" style="width:{width}px;height:{height}px;"></video>
+  <script>
+    window.__loadToken = {json_for_script(load_token)};
+    window.startPrimaryVideo = function (options) {{
+      const v = document.getElementById('v');
+      if (!v) return Promise.resolve(false);
+      const muted = Boolean(options && options.muted === true);
+      v.currentTime = 0;
+      v.volume = muted ? 0.25 : 0.01;
+      v.muted = muted;
+      return v.play().then(function () {{ return true; }}).catch(function () {{ return false; }});
+    }};
+    window.pausePrimaryVideo = function () {{
+      const v = document.getElementById('v');
+      if (v) v.pause();
+      return true;
+    }};
+    window.getVideoState = function () {{
+      const v = document.getElementById('v');
+      return {{
+        paused: v ? v.paused : true,
+        muted: v ? v.muted : true,
+        volume: v ? v.volume : 0,
+        currentTime: v ? v.currentTime : 0,
+        duration: v && Number.isFinite(v.duration) ? v.duration : 0,
+        videoWidth: v ? v.videoWidth : 0,
+        videoHeight: v ? v.videoHeight : 0,
+        floatingAttr: Boolean(document.querySelector('[data-sequoia-floating-target="1"]')),
+        hasFloatingStyle: Boolean(document.getElementById('sequoia-floating-video-style'))
+      }};
+    }};
+  </script>
+</body>
+</html>
+"""
+
+    def _render_phase51_decorative_preview(
+        self,
+        label: str,
+        mode: str,
+        video_src: str,
+        path_count: int,
+        load_id: str,
+    ) -> str:
+        esc_label = html.escape(label)
+        esc_src = html.escape(video_src)
+        esc_load = html.escape(load_id)
+        if mode == "muted-autoplay":
+            videos_markup = f"""
+  <video id="decorative-video" src="{esc_src}" muted autoplay loop playsinline width="320" height="180" style="width:320px;height:180px;"></video>"""
+        else:
+            videos_markup = f"""
+  <video id="decorative-video" src="{esc_src}" muted autoplay loop playsinline width="80" height="45" style="width:80px;height:45px;" aria-hidden="true"></video>
+  <video id="muted-preview" src="{esc_src}" muted autoplay loop playsinline width="320" height="180" style="width:320px;height:180px;"></video>"""
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Decorative Video Preview</title>
+</head>
+<body data-server-label="{esc_label}">
+  <h1>Decorative Video Preview</h1>
+  <p>Request count: <span id="request-count">{path_count}</span></p>
+  <p>Load ID: <span id="load-id">{esc_load}</span></p>{videos_markup}
+  <script>
+    window.startDecorativeVideos = function () {{
+      const videos = Array.from(document.querySelectorAll('video'));
+      return Promise.all(videos.map(function (v) {{
+        v.muted = true;
+        return v.play().then(function () {{ return true; }}).catch(function () {{ return false; }});
+      }})).then(function (results) {{ return results.some(Boolean); }});
+    }};
+    window.getVideoState = function () {{
+      const v = document.getElementById('decorative-video');
+      return {{
+        paused: v ? v.paused : true,
+        muted: v ? v.muted : true,
+        floatingAttr: Boolean(document.querySelector('[data-sequoia-floating-target="1"]')),
+        hasFloatingStyle: Boolean(document.getElementById('sequoia-floating-video-style'))
+      }};
+    }};
+  </script>
 </body>
 </html>
 """

@@ -261,7 +261,8 @@ public actor BrowserDatabase: BrowserStorageManaging {
     }
 
     /// Builds the full production `DatabaseMigrator` (`v1_initial_schema`, `v2_fts_backfill`,
-    /// `v3_saved_tabs_is_pinned`) with optional additional migrations (used in tests for rollback verification).
+    /// `v3_saved_tabs_is_pinned`, `v4_phase4_site_exceptions`) with optional additional migrations
+    /// (used in tests for rollback verification).
     public static func makeMigrator(
         extraMigrations: [(String, @Sendable (Database) throws -> Void)] = []
     ) -> DatabaseMigrator {
@@ -281,6 +282,23 @@ public actor BrowserDatabase: BrowserStorageManaging {
                 UPDATE saved_tabs
                 SET isPinned = 1
                 WHERE pinId IS NOT NULL
+                """)
+        }
+
+        // Phase 4: Per-Space content blocker site protection exceptions.
+        migrator.registerMigration("v4_phase4_site_exceptions", foreignKeyChecks: .immediate) { db in
+            try db.execute(sql: """
+                CREATE TABLE site_exceptions (
+                    spaceId TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+                    host TEXT NOT NULL,
+                    isProtectionDisabled INTEGER NOT NULL DEFAULT 1,
+                    updatedAt REAL NOT NULL,
+                    PRIMARY KEY (spaceId, host)
+                )
+                """)
+            try db.execute(sql: """
+                CREATE INDEX idx_site_exceptions_space
+                ON site_exceptions(spaceId)
                 """)
         }
 
@@ -1063,8 +1081,13 @@ public actor BrowserDatabase: BrowserStorageManaging {
                         sql: "SELECT 1 FROM downloads WHERE spaceId = ? LIMIT 1",
                         arguments: [existingID]
                     )) != nil
+                    let hasSiteExceptions = (try Int.fetchOne(
+                        db,
+                        sql: "SELECT 1 FROM site_exceptions WHERE spaceId = ? LIMIT 1",
+                        arguments: [existingID]
+                    )) != nil
 
-                    if !hasSavedTabs && !hasBookmarks && !hasHistory && !hasDownloads {
+                    if !hasSavedTabs && !hasBookmarks && !hasHistory && !hasDownloads && !hasSiteExceptions {
                         try db.execute(
                             sql: "DELETE FROM spaces WHERE id = ?",
                             arguments: [existingID]
@@ -1632,6 +1655,13 @@ public actor BrowserDatabase: BrowserStorageManaging {
                     arguments: [spaceID.uuidString]
                 )
             }
+
+            if scope.clearSiteExceptions {
+                try db.execute(
+                    sql: "DELETE FROM site_exceptions WHERE spaceId = ?",
+                    arguments: [spaceID.uuidString]
+                )
+            }
         }
     }
 
@@ -1657,6 +1687,203 @@ public actor BrowserDatabase: BrowserStorageManaging {
                 try db.execute(sql: "DELETE FROM global_pins")
                 try db.execute(sql: "DELETE FROM session_state")
             }
+
+            if scope.clearSiteExceptions {
+                try db.execute(sql: "DELETE FROM site_exceptions")
+            }
+        }
+    }
+
+    // MARK: - Site Protection Exceptions & Space Lifecycle (Phase 4)
+
+    public func upsertSiteException(_ exception: SiteProtectionException) async throws {
+        guard let normalizedHost = SiteProtectionException.normalizeHost(exception.host) else {
+            throw BrowserDatabaseError.invalidRecord("Site protection exception host cannot be empty or invalid.")
+        }
+
+        try await dbPool.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO site_exceptions(spaceId, host, isProtectionDisabled, updatedAt)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(spaceId, host) DO UPDATE SET
+                    isProtectionDisabled = excluded.isProtectionDisabled,
+                    updatedAt = excluded.updatedAt
+                """,
+                arguments: [
+                    exception.spaceID.uuidString,
+                    normalizedHost,
+                    exception.isProtectionDisabled ? 1 : 0,
+                    exception.updatedAt.timeIntervalSince1970,
+                ]
+            )
+        }
+    }
+
+    public func deleteSiteException(spaceID: UUID, host: String) async throws {
+        guard let normalizedHost = SiteProtectionException.normalizeHost(host) else {
+            return
+        }
+
+        try await dbPool.write { db in
+            try db.execute(
+                sql: "DELETE FROM site_exceptions WHERE spaceId = ? AND host = ?",
+                arguments: [spaceID.uuidString, normalizedHost]
+            )
+        }
+    }
+
+    public func listSiteExceptions(spaceID: UUID) async throws -> [SiteProtectionException] {
+        try await dbPool.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT spaceId, host, isProtectionDisabled, updatedAt
+                FROM site_exceptions
+                WHERE spaceId = ?
+                ORDER BY host ASC
+                """,
+                arguments: [spaceID.uuidString]
+            )
+            return rows.compactMap { row in
+                let spaceIDString: String? = row["spaceId"]
+                let host: String? = row["host"]
+                guard let spaceIDString,
+                      let decodedSpaceID = UUID(uuidString: spaceIDString),
+                      let host,
+                      let normalizedHost = SiteProtectionException.normalizeHost(host)
+                else {
+                    return nil
+                }
+                let disabledInt: Int = row["isProtectionDisabled"]
+                let updatedTimestamp: Double = row["updatedAt"]
+                return SiteProtectionException(
+                    spaceID: decodedSpaceID,
+                    host: normalizedHost,
+                    isProtectionDisabled: disabledInt != 0,
+                    updatedAt: Date(timeIntervalSince1970: updatedTimestamp)
+                )
+            }
+        }
+    }
+
+    public func upsertSpace(_ space: BrowserSpace) async throws {
+        let trimmedName = space.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw BrowserDatabaseError.invalidRecord("Space name cannot be empty.")
+        }
+
+        try await dbPool.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO spaces(id, name, dotColorHexDark, dotColorHexLight, sortOrder)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    dotColorHexDark = excluded.dotColorHexDark,
+                    dotColorHexLight = excluded.dotColorHexLight,
+                    sortOrder = excluded.sortOrder
+                """,
+                arguments: [
+                    space.id.uuidString,
+                    trimmedName,
+                    space.dotColorHexDark,
+                    space.dotColorHexLight,
+                    space.sortOrder,
+                ]
+            )
+        }
+    }
+
+    /// Atomically deletes a Space while enforcing that at least one Space remains, cleaning up
+    /// FTS5 rows BEFORE cascading base deletes, migrating `session_state.activeSpaceId` to
+    /// `fallbackActiveSpaceID` when needed, and leaving `global_pins` and other Spaces intact.
+    public func deleteSpace(spaceID: UUID, fallbackActiveSpaceID: UUID) async throws {
+        try await dbPool.write { db in
+            let spaceCount = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM spaces") ?? 0
+            guard spaceCount > 1 else {
+                throw BrowserDatabaseError.invalidRecord("Cannot delete the last remaining Space.")
+            }
+
+            guard spaceID != fallbackActiveSpaceID else {
+                throw BrowserDatabaseError.invalidRecord("Fallback active Space cannot match the Space being deleted.")
+            }
+
+            let fallbackExists = (try Int.fetchOne(
+                db,
+                sql: "SELECT 1 FROM spaces WHERE id = ? LIMIT 1",
+                arguments: [fallbackActiveSpaceID.uuidString]
+            )) != nil
+            guard fallbackExists else {
+                throw BrowserDatabaseError.invalidRecord("Fallback active Space does not exist.")
+            }
+
+            // Delete FTS5 rows BEFORE deleting/cascading base rows.
+            try db.execute(
+                sql: """
+                DELETE FROM history_fts
+                WHERE rowid IN (SELECT id FROM history_entries WHERE spaceId = ?)
+                """,
+                arguments: [spaceID.uuidString]
+            )
+            try db.execute(
+                sql: """
+                DELETE FROM bookmark_fts
+                WHERE rowid IN (SELECT id FROM bookmarks WHERE spaceId = ?)
+                """,
+                arguments: [spaceID.uuidString]
+            )
+
+            // Re-point session_state BEFORE deleting the Space row so ON DELETE CASCADE never wipes session_state.
+            try db.execute(
+                sql: """
+                UPDATE session_state
+                SET activeSpaceId = ?
+                WHERE singleton = 1 AND activeSpaceId = ?
+                """,
+                arguments: [fallbackActiveSpaceID.uuidString, spaceID.uuidString]
+            )
+
+            // Deleting the Space cascades saved_tabs, selected_tabs, history_entries, bookmarks,
+            // downloads, and site_exceptions while preserving global_pins for surviving Spaces.
+            try db.execute(
+                sql: "DELETE FROM spaces WHERE id = ?",
+                arguments: [spaceID.uuidString]
+            )
+        }
+    }
+
+    public func spaceDataCounts(
+        spaceID: UUID
+    ) async throws -> (bookmarkCount: Int, historyCount: Int, downloadCount: Int, exceptionCount: Int) {
+        try await dbPool.read { db in
+            let spaceIDString = spaceID.uuidString
+            let bookmarkCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM bookmarks WHERE spaceId = ?",
+                arguments: [spaceIDString]
+            ) ?? 0
+            let historyCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM history_entries WHERE spaceId = ?",
+                arguments: [spaceIDString]
+            ) ?? 0
+            let downloadCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM downloads WHERE spaceId = ?",
+                arguments: [spaceIDString]
+            ) ?? 0
+            let exceptionCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM site_exceptions WHERE spaceId = ?",
+                arguments: [spaceIDString]
+            ) ?? 0
+            return (
+                bookmarkCount: bookmarkCount,
+                historyCount: historyCount,
+                downloadCount: downloadCount,
+                exceptionCount: exceptionCount
+            )
         }
     }
 

@@ -287,6 +287,38 @@ public actor ManagedBrowserStorage: BrowserStorageManaging {
         try await db.clearAllNormalData(scope: scope)
     }
 
+    public func upsertSiteException(_ exception: SiteProtectionException) async throws {
+        let db = try await requireDatabase()
+        try await db.upsertSiteException(exception)
+    }
+
+    public func deleteSiteException(spaceID: UUID, host: String) async throws {
+        let db = try await requireDatabase()
+        try await db.deleteSiteException(spaceID: spaceID, host: host)
+    }
+
+    public func listSiteExceptions(spaceID: UUID) async throws -> [SiteProtectionException] {
+        let db = try await requireDatabase()
+        return try await db.listSiteExceptions(spaceID: spaceID)
+    }
+
+    public func upsertSpace(_ space: BrowserSpace) async throws {
+        let db = try await requireDatabase()
+        try await db.upsertSpace(space)
+    }
+
+    public func deleteSpace(spaceID: UUID, fallbackActiveSpaceID: UUID) async throws {
+        let db = try await requireDatabase()
+        try await db.deleteSpace(spaceID: spaceID, fallbackActiveSpaceID: fallbackActiveSpaceID)
+    }
+
+    public func spaceDataCounts(
+        spaceID: UUID
+    ) async throws -> (bookmarkCount: Int, historyCount: Int, downloadCount: Int, exceptionCount: Int) {
+        let db = try await requireDatabase()
+        return try await db.spaceDataCounts(spaceID: spaceID)
+    }
+
     // MARK: - Internal Helper
 
     private func requireDatabase() async throws -> BrowserDatabase {

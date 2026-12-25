@@ -703,6 +703,8 @@ public struct BrowserSettings: Sendable, Equatable, Codable {
     public var sidebarCollapsed: Bool
     public var showStartClock: Bool
     public var searchProvider: SearchProviderConfig
+    public var contentBlockerEnabled: Bool
+    public var floatingVideo: FloatingVideoSettings
 
     public init(
         theme: ThemePreference = .dark,
@@ -715,7 +717,9 @@ public struct BrowserSettings: Sendable, Equatable, Codable {
         cornerRadiusID: CornerRadiusID = .native,
         sidebarCollapsed: Bool = false,
         showStartClock: Bool = true,
-        searchProvider: SearchProviderConfig = .default
+        searchProvider: SearchProviderConfig = .default,
+        contentBlockerEnabled: Bool = true,
+        floatingVideo: FloatingVideoSettings = .default
     ) {
         self.theme = theme
         self.tabArchitecture = tabArchitecture
@@ -728,6 +732,41 @@ public struct BrowserSettings: Sendable, Equatable, Codable {
         self.sidebarCollapsed = sidebarCollapsed
         self.showStartClock = showStartClock
         self.searchProvider = searchProvider
+        self.contentBlockerEnabled = contentBlockerEnabled
+        self.floatingVideo = floatingVideo
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case theme
+        case tabArchitecture
+        case preferredTopLayout
+        case newTabMode
+        case logoID
+        case paletteID
+        case vibrancyID
+        case cornerRadiusID
+        case sidebarCollapsed
+        case showStartClock
+        case searchProvider
+        case contentBlockerEnabled
+        case floatingVideo
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.theme = try container.decodeIfPresent(ThemePreference.self, forKey: .theme) ?? .dark
+        self.tabArchitecture = try container.decodeIfPresent(TabArchitecture.self, forKey: .tabArchitecture) ?? .verticalSidebar
+        self.preferredTopLayout = try container.decodeIfPresent(PreferredTopLayout.self, forKey: .preferredTopLayout) ?? .compactTop
+        self.newTabMode = try container.decodeIfPresent(NewTabMode.self, forKey: .newTabMode) ?? .startPage
+        self.logoID = try container.decodeIfPresent(BrandLogoID.self, forKey: .logoID) ?? .prismSlash
+        self.paletteID = try container.decodeIfPresent(PaletteID.self, forKey: .paletteID) ?? .monochrome
+        self.vibrancyID = try container.decodeIfPresent(VibrancyID.self, forKey: .vibrancyID) ?? .ultraThin
+        self.cornerRadiusID = try container.decodeIfPresent(CornerRadiusID.self, forKey: .cornerRadiusID) ?? .native
+        self.sidebarCollapsed = try container.decodeIfPresent(Bool.self, forKey: .sidebarCollapsed) ?? false
+        self.showStartClock = try container.decodeIfPresent(Bool.self, forKey: .showStartClock) ?? true
+        self.searchProvider = try container.decodeIfPresent(SearchProviderConfig.self, forKey: .searchProvider) ?? .default
+        self.contentBlockerEnabled = try container.decodeIfPresent(Bool.self, forKey: .contentBlockerEnabled) ?? true
+        self.floatingVideo = try container.decodeIfPresent(FloatingVideoSettings.self, forKey: .floatingVideo) ?? .default
     }
 
     public static let `default` = BrowserSettings()
@@ -940,6 +979,7 @@ public enum CommandActionID: String, Sendable, Equatable, CaseIterable {
     case openSettings = "open-settings"
     case reopenClosedTab = "reopen-closed-tab"
     case bookmarkCurrentTab = "bookmark-current-tab"
+    case toggleMusicPlayer = "toggle-music-player"
 }
 
 public struct CommandPaletteItem: Identifiable, Sendable, Equatable {
@@ -1100,23 +1140,31 @@ public struct DataClearingScope: Sendable, Equatable {
     public var clearDownloads: Bool
     public var clearBookmarksAndFavorites: Bool
     public var clearSavedTabsAndPins: Bool
+    public var clearSiteExceptions: Bool
 
     public init(
         clearHistory: Bool = true,
         clearSiteData: Bool = true,
         clearDownloads: Bool = true,
         clearBookmarksAndFavorites: Bool = false,
-        clearSavedTabsAndPins: Bool = false
+        clearSavedTabsAndPins: Bool = false,
+        clearSiteExceptions: Bool = false
     ) {
         self.clearHistory = clearHistory
         self.clearSiteData = clearSiteData
         self.clearDownloads = clearDownloads
         self.clearBookmarksAndFavorites = clearBookmarksAndFavorites
         self.clearSavedTabsAndPins = clearSavedTabsAndPins
+        self.clearSiteExceptions = clearSiteExceptions
     }
 
     public var isEmpty: Bool {
-        !clearHistory && !clearSiteData && !clearDownloads && !clearBookmarksAndFavorites && !clearSavedTabsAndPins
+        !clearHistory
+            && !clearSiteData
+            && !clearDownloads
+            && !clearBookmarksAndFavorites
+            && !clearSavedTabsAndPins
+            && !clearSiteExceptions
     }
 
     /// True ONLY when the user explicitly opted to remove open/saved tabs and pins (A65).
@@ -1140,6 +1188,7 @@ public struct DataClearingScope: Sendable, Equatable {
         if clearSiteData { names.append("cookies and cached site data") }
         if clearDownloads { names.append("download records") }
         if clearBookmarksAndFavorites { names.append("bookmarks and Start Page favorites") }
+        if clearSiteExceptions { names.append("site protection exceptions") }
         if clearSavedTabsAndPins {
             names.append(
                 forAllSpaces
@@ -1173,6 +1222,7 @@ public enum PersistenceWriteCategory: String, Sendable, Equatable, Hashable {
     case bookmarksAndFavorites
     case downloads
     case sessionSnapshot
+    case siteExceptions
 }
 
 public enum TerminationFlushOutcome: Sendable, Equatable {
@@ -1264,4 +1314,889 @@ public struct DownloadActionError: Error, Sendable, Equatable, LocalizedError {
     }
 
     public var errorDescription: String? { message }
+}
+
+// MARK: - Phase 4 Content Blocking & Complete Spaces Management Models
+
+public enum ContentBlockerStatus: Sendable, Equatable {
+    case compiling
+    case active(ruleCount: Int, version: String, usingFallback: Bool)
+    case disabled
+    case unavailable(reason: String)
+
+    public var isActive: Bool {
+        if case .active = self { return true }
+        return false
+    }
+
+    public var isCompiling: Bool {
+        if case .compiling = self { return true }
+        return false
+    }
+
+    public var isUnavailable: Bool {
+        if case .unavailable = self { return true }
+        return false
+    }
+
+    public var summaryLabel: String {
+        switch self {
+        case .compiling:
+            return "Compiling protection rules…"
+        case .active(let count, _, let usingFallback):
+            return usingFallback
+                ? "Fallback protection active (\(count) rules)"
+                : "Protection active (\(count) rules)"
+        case .disabled:
+            return "Protection disabled in Settings"
+        case .unavailable(let reason):
+            return "Protection unavailable: \(reason)"
+        }
+    }
+}
+
+public struct ContentBlockerRuleSummary: Sendable, Equatable {
+    public let identifier: String
+    public let version: String
+    public let ruleCount: Int
+    public let sha256: String
+    public let usingFallback: Bool
+    public let compiledFromCache: Bool
+
+    public init(
+        identifier: String,
+        version: String,
+        ruleCount: Int,
+        sha256: String,
+        usingFallback: Bool,
+        compiledFromCache: Bool
+    ) {
+        self.identifier = identifier
+        self.version = version
+        self.ruleCount = ruleCount
+        self.sha256 = sha256
+        self.usingFallback = usingFallback
+        self.compiledFromCache = compiledFromCache
+    }
+}
+
+public struct SiteProtectionException: Identifiable, Sendable, Equatable, Hashable, Codable {
+    public let spaceID: UUID
+    public let host: String
+    public let isProtectionDisabled: Bool
+    public let updatedAt: Date
+
+    public var id: String { "\(spaceID.uuidString):\(host)" }
+
+    public init(
+        spaceID: UUID,
+        host: String,
+        isProtectionDisabled: Bool = true,
+        updatedAt: Date = Date()
+    ) {
+        self.spaceID = spaceID
+        self.host = Self.normalizeHost(host) ?? host.lowercased()
+        self.isProtectionDisabled = isProtectionDisabled
+        self.updatedAt = updatedAt
+    }
+
+    /// Normalizes a site host for per-Space / per-private-session content blocker exceptions.
+    /// Accepts `http` and `https` hosts only; strips trailing dots and lowercases ASCII.
+    public static func normalizeHost(for url: URL?) -> String? {
+        guard let url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host
+        else {
+            return nil
+        }
+        return normalizeHost(host)
+    }
+
+    public static func normalizeHost(_ rawHost: String) -> String? {
+        var trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while trimmed.hasSuffix(".") {
+            trimmed.removeLast()
+        }
+        guard !trimmed.isEmpty,
+              !trimmed.contains("/"),
+              !trimmed.contains(" "),
+              !trimmed.contains("@")
+        else {
+            return nil
+        }
+        return trimmed
+    }
+}
+
+/// Effective Shield state for the currently active tab (strictly honest — never fabricates blocked counts).
+public struct ActiveTabShieldState: Sendable, Equatable {
+    public let host: String?
+    public let isPrivate: Bool
+    public let globalEnabled: Bool
+    public let isSitePaused: Bool
+    public let blockerStatus: ContentBlockerStatus
+    public let isApplyingToCurrentTab: Bool
+    public let isAwaitingInitialProtectionDecision: Bool
+
+    public init(
+        host: String?,
+        isPrivate: Bool,
+        globalEnabled: Bool,
+        isSitePaused: Bool,
+        blockerStatus: ContentBlockerStatus,
+        isApplyingToCurrentTab: Bool,
+        isAwaitingInitialProtectionDecision: Bool = false
+    ) {
+        self.host = host
+        self.isPrivate = isPrivate
+        self.globalEnabled = globalEnabled
+        self.isSitePaused = isSitePaused
+        self.blockerStatus = blockerStatus
+        self.isApplyingToCurrentTab = isApplyingToCurrentTab
+        self.isAwaitingInitialProtectionDecision = isAwaitingInitialProtectionDecision
+    }
+
+    public var canToggleSiteException: Bool {
+        host != nil && globalEnabled
+    }
+
+    public var statusHeadline: String {
+        if !globalEnabled {
+            return "Shields Off Globally"
+        }
+        if case .unavailable = blockerStatus {
+            return "Protection Unavailable"
+        }
+        if case .compiling = blockerStatus {
+            return "Preparing Protection…"
+        }
+        if isSitePaused, let host {
+            return "Paused on \(host)"
+        }
+        if isApplyingToCurrentTab {
+            return "Shields Up"
+        }
+        return "Shields Ready"
+    }
+}
+
+public struct SpaceColorPreset: Identifiable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let name: String
+    public let darkHex: String
+    public let lightHex: String
+
+    public init(id: String, name: String, darkHex: String, lightHex: String) {
+        self.id = id
+        self.name = name
+        self.darkHex = darkHex
+        self.lightHex = lightHex
+    }
+
+    public static let allPresets: [SpaceColorPreset] = [
+        SpaceColorPreset(id: "blue", name: "Ocean Blue", darkHex: "#60A5FA", lightHex: "#2563EB"),
+        SpaceColorPreset(id: "purple", name: "Iris Violet", darkHex: "#A78BFA", lightHex: "#7C3AED"),
+        SpaceColorPreset(id: "emerald", name: "Forest Emerald", darkHex: "#34D399", lightHex: "#059669"),
+        SpaceColorPreset(id: "rose", name: "Warm Rose", darkHex: "#FB7185", lightHex: "#E11D48"),
+        SpaceColorPreset(id: "amber", name: "Solar Amber", darkHex: "#FBBF24", lightHex: "#D97706"),
+        SpaceColorPreset(id: "cyan", name: "Obsidian Cyan", darkHex: "#22D3EE", lightHex: "#0891B2"),
+        SpaceColorPreset(id: "slate", name: "Titanium Slate", darkHex: "#94A3B8", lightHex: "#475569"),
+    ]
+}
+
+public struct SpaceDeletionSummary: Sendable, Equatable {
+    public let spaceID: UUID
+    public let spaceName: String
+    public let openTabCount: Int
+    public let localPinCount: Int
+    public let bookmarkCount: Int
+    public let historyCount: Int
+    public let downloadCount: Int
+    public let exceptionCount: Int
+
+    public init(
+        spaceID: UUID,
+        spaceName: String,
+        openTabCount: Int,
+        localPinCount: Int,
+        bookmarkCount: Int,
+        historyCount: Int,
+        downloadCount: Int,
+        exceptionCount: Int
+    ) {
+        self.spaceID = spaceID
+        self.spaceName = spaceName
+        self.openTabCount = openTabCount
+        self.localPinCount = localPinCount
+        self.bookmarkCount = bookmarkCount
+        self.historyCount = historyCount
+        self.downloadCount = downloadCount
+        self.exceptionCount = exceptionCount
+    }
+
+    public var confirmationMessage: String {
+        var parts: [String] = []
+        parts.append("\(openTabCount) open tab\(openTabCount == 1 ? "" : "s")")
+        if localPinCount > 0 {
+            parts.append("\(localPinCount) local pin\(localPinCount == 1 ? "" : "s")")
+        }
+        if bookmarkCount > 0 {
+            parts.append("\(bookmarkCount) bookmark\(bookmarkCount == 1 ? "" : "s")/favorite\(bookmarkCount == 1 ? "" : "s")")
+        }
+        if historyCount > 0 {
+            parts.append("\(historyCount) history item\(historyCount == 1 ? "" : "s")")
+        }
+        if downloadCount > 0 {
+            parts.append("\(downloadCount) download record\(downloadCount == 1 ? "" : "s")")
+        }
+        if exceptionCount > 0 {
+            parts.append("\(exceptionCount) site exception\(exceptionCount == 1 ? "" : "s")")
+        }
+        return "Deleting \"\(spaceName)\" permanently removes its persistent website cookies/storage and \(parts.joined(separator: ", ")). Other Spaces, shared cross-Space pins, and downloaded files on disk remain untouched."
+    }
+}
+
+public struct SpaceDeletionResult: Sendable, Equatable {
+    public let spaceID: UUID
+    public let spaceName: String
+    public let succeeded: Bool
+    public let warningMessage: String?
+
+    public init(
+        spaceID: UUID,
+        spaceName: String,
+        succeeded: Bool,
+        warningMessage: String? = nil
+    ) {
+        self.spaceID = spaceID
+        self.spaceName = spaceName
+        self.succeeded = succeeded
+        self.warningMessage = warningMessage
+    }
+}
+
+// MARK: - Phase 5 Integrated Music, Web Media Bridge & Tab Hibernation Models (Contract C)
+
+/// Pure duration & queue math ported from `src/lib/musicPlayer.ts` plus invalid/indefinite time handling (Issue #3).
+public enum MusicTimeFormatter {
+    /// Formats finite non-negative seconds as `m:ss` (matching `src/lib/musicPlayer.test.ts`).
+    /// Negative, NaN, and non-finite inputs safely clamp to `"0:00"`.
+    public static func formatDuration(_ seconds: Double) -> String {
+        guard seconds.isFinite, !seconds.isNaN, seconds > 0 else {
+            return "0:00"
+        }
+        let safe = Int(floor(seconds))
+        let mins = safe / 60
+        let secs = safe % 60
+        return String(format: "%d:%02d", mins, secs)
+    }
+
+    /// Formats an optional duration where `nil`, `NaN`, `<= 0`, or non-finite values represent an
+    /// indefinite or live stream (returns `"LIVE"` if `isLive` else `"--:--"`).
+    public static func formatOptionalDuration(_ seconds: Double?, isLive: Bool = false) -> String {
+        if isLive {
+            return "LIVE"
+        }
+        guard let seconds, seconds.isFinite, !seconds.isNaN, seconds > 0 else {
+            return "--:--"
+        }
+        return formatDuration(seconds)
+    }
+
+    /// Formats remaining time as `"-m:ss"`, or `"LIVE"` / `"--:--"` when total duration is indefinite or invalid.
+    public static func formatRemaining(current: Double, duration: Double?, isLive: Bool = false) -> String {
+        if isLive {
+            return "LIVE"
+        }
+        guard let duration, duration.isFinite, !duration.isNaN, duration > 0 else {
+            return "--:--"
+        }
+        let safeCurrent = (current.isFinite && !current.isNaN) ? max(0, current) : 0
+        let remaining = max(0, duration - safeCurrent)
+        return "-\(formatDuration(remaining))"
+    }
+
+    public static func nextTrackIndex(currentIndex: Int, total: Int) -> Int {
+        guard total > 0 else { return 0 }
+        let normalized = ((currentIndex % total) + total) % total
+        return (normalized + 1) % total
+    }
+
+    public static func previousTrackIndex(currentIndex: Int, total: Int) -> Int {
+        guard total > 0 else { return 0 }
+        let normalized = ((currentIndex % total) + total) % total
+        return (normalized - 1 + total) % total
+    }
+
+    public static func clampProgress(_ seconds: Double, duration: Double?) -> Double {
+        guard seconds.isFinite, !seconds.isNaN else { return 0 }
+        guard let duration, duration.isFinite, !duration.isNaN, duration > 0 else {
+            return max(0, seconds)
+        }
+        return max(0, min(seconds, duration))
+    }
+}
+
+public enum MusicSourceKind: String, Sendable, Equatable, Codable, CaseIterable {
+    case ambient
+    case localFile
+    case webMedia
+
+    public var sourceSubtitle: String {
+        switch self {
+        case .ambient:
+            return "Ambient Focus · Live Synth"
+        case .localFile:
+            return "Local Audio"
+        case .webMedia:
+            return "Tab Media"
+        }
+    }
+}
+
+public struct AmbientPreset: Identifiable, Sendable, Equatable, Codable, Hashable {
+    public let id: String
+    public let title: String
+    public let artist: String
+    public let album: String
+    public let chordHz: [Double]
+    public let pulseBpm: Double
+    public let gradientTopHex: String
+    public let gradientBottomHex: String
+    public let referenceDurationSec: Double
+
+    public init(
+        id: String,
+        title: String,
+        artist: String,
+        album: String,
+        chordHz: [Double],
+        pulseBpm: Double,
+        gradientTopHex: String,
+        gradientBottomHex: String,
+        referenceDurationSec: Double
+    ) {
+        self.id = id
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.chordHz = chordHz
+        self.pulseBpm = pulseBpm
+        self.gradientTopHex = gradientTopHex
+        self.gradientBottomHex = gradientBottomHex
+        self.referenceDurationSec = referenceDurationSec
+    }
+
+    /// Exact 4 offline Sequoia Focus synth presets from `src/lib/musicPlayer.ts` & Requirements §2.2.
+    public static let allPresets: [AmbientPreset] = [
+        AmbientPreset(
+            id: "glass-horizon",
+            title: "Glass Horizon",
+            artist: "Kōji Sato",
+            album: "Sequoia Sessions",
+            chordHz: [146.83, 220.0, 277.18, 329.63], // Dmaj9
+            pulseBpm: 68,
+            gradientTopHex: "#1B2030",
+            gradientBottomHex: "#0D1018",
+            referenceDurationSec: 222
+        ),
+        AmbientPreset(
+            id: "alabaster-light",
+            title: "Alabaster Light",
+            artist: "Nori Takahashi",
+            album: "Quiet Hours",
+            chordHz: [196.0, 246.94, 293.66, 369.99], // Gmaj7
+            pulseBpm: 62,
+            gradientTopHex: "#D9D5CE",
+            gradientBottomHex: "#ACA69E",
+            referenceDurationSec: 244
+        ),
+        AmbientPreset(
+            id: "optical-drift",
+            title: "Optical Drift",
+            artist: "Studio Aether",
+            album: "Tactile Tape",
+            chordHz: [130.81, 196.0, 246.94, 293.66], // Cmaj9
+            pulseBpm: 74,
+            gradientTopHex: "#19252B",
+            gradientBottomHex: "#0B1014",
+            referenceDurationSec: 195
+        ),
+        AmbientPreset(
+            id: "midnight-silk",
+            title: "Midnight Silk",
+            artist: "Astrid Lindqvist",
+            album: "Nordic Focus",
+            chordHz: [174.61, 207.65, 261.63, 311.13], // Fm7
+            pulseBpm: 64,
+            gradientTopHex: "#1D1E2E",
+            gradientBottomHex: "#0E0F17",
+            referenceDurationSec: 258
+        ),
+    ]
+}
+
+public struct LocalAudioTrack: Identifiable, Sendable, Equatable, Codable {
+    public let id: UUID
+    public var title: String
+    public var artist: String
+    public var album: String
+    public var durationSeconds: Double?
+    public let fileURL: URL
+    public var securityScopedBookmarkData: Data?
+    public var formatLabel: String
+    public var artworkJPEGData: Data?
+
+    public init(
+        id: UUID = UUID(),
+        title: String,
+        artist: String = "Local Track",
+        album: String = "Local Audio",
+        durationSeconds: Double? = nil,
+        fileURL: URL,
+        securityScopedBookmarkData: Data? = nil,
+        formatLabel: String = "Audio",
+        artworkJPEGData: Data? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.durationSeconds = durationSeconds
+        self.fileURL = fileURL
+        self.securityScopedBookmarkData = securityScopedBookmarkData
+        self.formatLabel = formatLabel
+        self.artworkJPEGData = artworkJPEGData
+    }
+}
+
+public struct WebMediaSnapshot: Sendable, Equatable {
+    public let tabID: UUID
+    public let identity: BrowsingIdentity
+    public let documentGeneration: Int
+    public let origin: String
+    public let title: String
+    public let isPlaying: Bool
+    public let isMuted: Bool
+    public let volume: Double
+    public let currentTime: Double
+    /// `nil` represents live or indefinite media duration (never fabricated).
+    public let duration: Double?
+    public let isLive: Bool
+    public let hasVideo: Bool
+    public let videoWidth: Int
+    public let videoHeight: Int
+    public let isPrimaryCandidate: Bool
+    public let isSystemPiP: Bool
+    public let isUserInitiated: Bool
+    public let canControl: Bool
+    public let unavailableReason: String?
+    public let updatedAt: Date
+
+    public init(
+        tabID: UUID,
+        identity: BrowsingIdentity,
+        documentGeneration: Int,
+        origin: String,
+        title: String,
+        isPlaying: Bool,
+        isMuted: Bool,
+        volume: Double,
+        currentTime: Double,
+        duration: Double?,
+        isLive: Bool = false,
+        hasVideo: Bool = false,
+        videoWidth: Int = 0,
+        videoHeight: Int = 0,
+        isPrimaryCandidate: Bool = false,
+        isSystemPiP: Bool = false,
+        isUserInitiated: Bool = false,
+        canControl: Bool = true,
+        unavailableReason: String? = nil,
+        updatedAt: Date = Date()
+    ) {
+        self.tabID = tabID
+        self.identity = identity
+        self.documentGeneration = documentGeneration
+        self.origin = origin
+        self.title = title
+        self.isPlaying = isPlaying
+        self.isMuted = isMuted
+        self.volume = volume
+        self.currentTime = currentTime
+        self.duration = duration
+        self.isLive = isLive
+        self.hasVideo = hasVideo
+        self.videoWidth = videoWidth
+        self.videoHeight = videoHeight
+        self.isPrimaryCandidate = isPrimaryCandidate
+        self.isSystemPiP = isSystemPiP
+        self.isUserInitiated = isUserInitiated
+        self.canControl = canControl
+        self.unavailableReason = unavailableReason
+        self.updatedAt = updatedAt
+    }
+
+    public var isPrivate: Bool { identity.isPrivate }
+
+    public var aspectRatio: Double? {
+        guard videoWidth > 0, videoHeight > 0 else { return nil }
+        return Double(videoWidth) / Double(videoHeight)
+    }
+}
+
+public enum MediaBridgeCommand: Sendable, Equatable {
+    case play
+    case pause
+    case togglePlayPause
+    case setMuted(Bool)
+    case setVolume(Double)
+    case seekTo(Double)
+    case seekBy(Double)
+    case enterFloatingPresentation
+    case exitFloatingPresentation
+    case requestFullscreen
+    case requestSystemPiP
+}
+
+public enum MediaBridgeConfiguration {
+    public static let contentWorldName = "local.sequoia.media-bridge"
+    public static let messageHandlerName = "sequoiaMedia"
+    public static let maxTitleLength = 240
+    public static let maxOriginLength = 256
+    public static let minimumProgressIntervalSeconds: TimeInterval = 0.95
+}
+
+public enum TabHibernationProtectionReason: String, Sendable, Equatable, Hashable, CaseIterable {
+    case activeTab
+    case pinnedTab
+    case playingAudioOrMedia
+    case capturingMedia
+    case activeDownload
+    case unsavedFormInput
+    case activeAuthentication
+    case floatingVideoSource
+    case uncertainActivity
+    case autoEvictionDisabled
+    case belowIdleThreshold
+}
+
+public struct TabHibernationEvaluation: Sendable, Equatable {
+    public let tabID: UUID
+    public let idleSeconds: TimeInterval
+    public let protectionReasons: Set<TabHibernationProtectionReason>
+    public let isEligibleForEviction: Bool
+
+    public init(
+        tabID: UUID,
+        idleSeconds: TimeInterval,
+        protectionReasons: Set<TabHibernationProtectionReason>,
+        isEligibleForEviction: Bool
+    ) {
+        self.tabID = tabID
+        self.idleSeconds = idleSeconds
+        self.protectionReasons = protectionReasons
+        self.isEligibleForEviction = isEligibleForEviction
+    }
+}
+
+// MARK: - Phase 5.1 Automatic Floating Video Player Models
+
+public enum FloatingVideoWebsiteScope: String, CaseIterable, Sendable, Equatable, Codable, Identifiable {
+    case youtubeOnly = "youtube-only"
+    case allSupported = "all-supported"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .youtubeOnly: return "YouTube only"
+        case .allSupported: return "All supported websites"
+        }
+    }
+}
+
+public enum FloatingVideoCorner: String, CaseIterable, Sendable, Equatable, Codable, Identifiable {
+    case topLeft = "top-left"
+    case topRight = "top-right"
+    case bottomLeft = "bottom-left"
+    case bottomRight = "bottom-right"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .topLeft: return "Top Left"
+        case .topRight: return "Top Right"
+        case .bottomLeft: return "Bottom Left"
+        case .bottomRight: return "Bottom Right"
+        }
+    }
+}
+
+/// Persisted local preferences for the automatic floating video player.
+/// Privacy guarantee: NEVER stores video URLs, titles, thumbnails, history, or private metadata.
+public struct FloatingVideoSettings: Sendable, Equatable, Codable {
+    public static let defaultWidthPt: Double = 320
+    public static let minWidthPt: Double = 240
+    public static let maxWidthPt: Double = 640
+    public static let maxViewportWidthFraction: Double = 0.45
+    public static let edgeInsetPt: Double = 18
+
+    public var autoShowOnTabSwitch: Bool
+    public var websiteScope: FloatingVideoWebsiteScope
+    public var rememberSizeAndPosition: Bool
+    public var pauseOnClose: Bool
+    public var preferredCorner: FloatingVideoCorner
+    public var preferredWidthPt: Double
+
+    public init(
+        autoShowOnTabSwitch: Bool = true,
+        websiteScope: FloatingVideoWebsiteScope = .youtubeOnly,
+        rememberSizeAndPosition: Bool = true,
+        pauseOnClose: Bool = true,
+        preferredCorner: FloatingVideoCorner = .bottomRight,
+        preferredWidthPt: Double = FloatingVideoSettings.defaultWidthPt
+    ) {
+        self.autoShowOnTabSwitch = autoShowOnTabSwitch
+        self.websiteScope = websiteScope
+        self.rememberSizeAndPosition = rememberSizeAndPosition
+        self.pauseOnClose = pauseOnClose
+        self.preferredCorner = preferredCorner
+        self.preferredWidthPt = Self.clampedPreferredWidth(preferredWidthPt)
+    }
+
+    public static let `default` = FloatingVideoSettings()
+
+    public static func clampedPreferredWidth(_ raw: Double) -> Double {
+        guard raw.isFinite, !raw.isNaN else { return defaultWidthPt }
+        return max(minWidthPt, min(maxWidthPt, raw))
+    }
+
+    public mutating func resetPositionAndSize() {
+        preferredCorner = .bottomRight
+        preferredWidthPt = Self.defaultWidthPt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case autoShowOnTabSwitch
+        case websiteScope
+        case rememberSizeAndPosition
+        case pauseOnClose
+        case preferredCorner
+        case preferredWidthPt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.autoShowOnTabSwitch = try c.decodeIfPresent(Bool.self, forKey: .autoShowOnTabSwitch) ?? true
+        self.websiteScope = try c.decodeIfPresent(FloatingVideoWebsiteScope.self, forKey: .websiteScope) ?? .youtubeOnly
+        self.rememberSizeAndPosition = try c.decodeIfPresent(Bool.self, forKey: .rememberSizeAndPosition) ?? true
+        self.pauseOnClose = try c.decodeIfPresent(Bool.self, forKey: .pauseOnClose) ?? true
+        self.preferredCorner = try c.decodeIfPresent(FloatingVideoCorner.self, forKey: .preferredCorner) ?? .bottomRight
+        let rawWidth = try c.decodeIfPresent(Double.self, forKey: .preferredWidthPt) ?? Self.defaultWidthPt
+        self.preferredWidthPt = Self.clampedPreferredWidth(rawWidth)
+    }
+}
+
+public struct FloatingVideoSession: Sendable, Equatable {
+    public let sourceTabID: UUID
+    public let identity: BrowsingIdentity
+    public let documentGeneration: Int
+    public let sourceOrigin: String
+    public var title: String
+    public var isPlaying: Bool
+    public var isMuted: Bool
+    public var volume: Double
+    public var currentTime: Double
+    public var duration: Double?
+    public var isLive: Bool
+    public var aspectRatio: Double
+    public var canControl: Bool
+    public let activatedAt: Date
+
+    public init(
+        sourceTabID: UUID,
+        identity: BrowsingIdentity,
+        documentGeneration: Int,
+        sourceOrigin: String,
+        title: String,
+        isPlaying: Bool,
+        isMuted: Bool,
+        volume: Double,
+        currentTime: Double,
+        duration: Double?,
+        isLive: Bool,
+        aspectRatio: Double,
+        canControl: Bool = true,
+        activatedAt: Date = Date()
+    ) {
+        self.sourceTabID = sourceTabID
+        self.identity = identity
+        self.documentGeneration = documentGeneration
+        self.sourceOrigin = sourceOrigin
+        self.title = title
+        self.isPlaying = isPlaying
+        self.isMuted = isMuted
+        self.volume = volume
+        self.currentTime = currentTime
+        self.duration = duration
+        self.isLive = isLive
+        self.aspectRatio = Self.clampedAspectRatio(aspectRatio)
+        self.canControl = canControl
+        self.activatedAt = activatedAt
+    }
+
+    public var canSeek: Bool {
+        guard canControl, !isLive, let duration else { return false }
+        return duration.isFinite && duration > 0
+    }
+
+    public static func clampedAspectRatio(_ raw: Double?) -> Double {
+        guard let raw, raw.isFinite, !raw.isNaN, raw > 0 else {
+            return 16.0 / 9.0
+        }
+        return max(0.45, min(2.6, raw))
+    }
+}
+
+/// Pure, deterministic viewport geometry and 4-corner snapping math for the floating video player.
+public enum FloatingVideoGeometry {
+    public static func resolvedSize(
+        preferredWidth: Double,
+        aspectRatio: Double,
+        viewportSize: CGSize,
+        inset: Double = FloatingVideoSettings.edgeInsetPt
+    ) -> CGSize {
+        let ratio = FloatingVideoSession.clampedAspectRatio(aspectRatio)
+        let availableWidth = max(120.0, Double(viewportSize.width) - inset * 2.0)
+        let availableHeight = max(90.0, Double(viewportSize.height) - inset * 2.0)
+
+        let maxAllowedWidth = min(
+            FloatingVideoSettings.maxWidthPt,
+            max(min(FloatingVideoSettings.minWidthPt, availableWidth), Double(viewportSize.width) * FloatingVideoSettings.maxViewportWidthFraction),
+            availableWidth
+        )
+        let minAllowedWidth = min(FloatingVideoSettings.minWidthPt, maxAllowedWidth)
+        var width = max(minAllowedWidth, min(maxAllowedWidth, preferredWidth.isFinite ? preferredWidth : FloatingVideoSettings.defaultWidthPt))
+        var height = width / ratio
+
+        // Prevent tall portrait/square videos from exceeding 52% of viewport height (or available height) without stretching.
+        let maxAllowedHeight = min(availableHeight, max(160.0, Double(viewportSize.height) * 0.52))
+        if height > maxAllowedHeight {
+            height = maxAllowedHeight
+            width = height * ratio
+        }
+        if width > availableWidth {
+            width = availableWidth
+            height = width / ratio
+        }
+        return CGSize(width: floor(width), height: floor(height))
+    }
+
+    public static func origin(
+        for corner: FloatingVideoCorner,
+        playerSize: CGSize,
+        viewportSize: CGSize,
+        inset: Double = FloatingVideoSettings.edgeInsetPt
+    ) -> CGPoint {
+        let minX = inset
+        let maxX = max(minX, Double(viewportSize.width) - Double(playerSize.width) - inset)
+        let minY = inset
+        let maxY = max(minY, Double(viewportSize.height) - Double(playerSize.height) - inset)
+        switch corner {
+        case .topLeft:
+            return CGPoint(x: minX, y: minY)
+        case .topRight:
+            return CGPoint(x: maxX, y: minY)
+        case .bottomLeft:
+            return CGPoint(x: minX, y: maxY)
+        case .bottomRight:
+            return CGPoint(x: maxX, y: maxY)
+        }
+    }
+
+    public static func clampedOrigin(
+        _ proposed: CGPoint,
+        playerSize: CGSize,
+        viewportSize: CGSize,
+        inset: Double = FloatingVideoSettings.edgeInsetPt
+    ) -> CGPoint {
+        let minX = inset
+        let maxX = max(minX, Double(viewportSize.width) - Double(playerSize.width) - inset)
+        let minY = inset
+        let maxY = max(minY, Double(viewportSize.height) - Double(playerSize.height) - inset)
+        let x = proposed.x.isFinite ? max(minX, min(maxX, Double(proposed.x))) : maxX
+        let y = proposed.y.isFinite ? max(minY, min(maxY, Double(proposed.y))) : maxY
+        return CGPoint(x: x, y: y)
+    }
+
+    public static func nearestCorner(
+        for origin: CGPoint,
+        playerSize: CGSize,
+        viewportSize: CGSize
+    ) -> FloatingVideoCorner {
+        let centerX = Double(origin.x) + Double(playerSize.width) * 0.5
+        let centerY = Double(origin.y) + Double(playerSize.height) * 0.5
+        let isRight = centerX >= Double(viewportSize.width) * 0.5
+        let isBottom = centerY >= Double(viewportSize.height) * 0.5
+        switch (isRight, isBottom) {
+        case (false, false): return .topLeft
+        case (true, false): return .topRight
+        case (false, true): return .bottomLeft
+        case (true, true): return .bottomRight
+        }
+    }
+}
+
+/// Pure eligibility checks for Phase 5.1 automatic floating video activation.
+public enum FloatingVideoEligibility {
+    public static let youtubeHosts: Set<String> = [
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtu.be",
+    ]
+
+    public static func isYouTubeURL(_ url: URL?) -> Bool {
+        guard let url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = SiteProtectionException.normalizeHost(for: url)
+        else {
+            return false
+        }
+        return youtubeHosts.contains(host)
+    }
+
+    public static func isEligibleURL(
+        _ url: URL?,
+        scope: FloatingVideoWebsiteScope,
+        allowLoopbackYouTubeFixture: Bool = false
+    ) -> Bool {
+        guard let url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = SiteProtectionException.normalizeHost(for: url)
+        else {
+            return false
+        }
+        switch scope {
+        case .youtubeOnly:
+            if youtubeHosts.contains(host) {
+                return true
+            }
+            if allowLoopbackYouTubeFixture,
+               (host == "127.0.0.1" || host == "localhost"),
+               url.path.hasPrefix("/phase51/youtube-")
+            {
+                return true
+            }
+            return false
+        case .allSupported:
+            return true
+        }
+    }
 }

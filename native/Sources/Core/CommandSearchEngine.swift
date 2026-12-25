@@ -110,6 +110,13 @@ public struct CommandSearchEngine: CommandSearching, Sendable {
             subtitle: "Restore the most recently closed normal tab (⇧⌘T)",
             keywords: "reopen closed tab undo restore"
         ),
+        ActionDefinition(
+            id: "cmd-action-toggle-music-player",
+            actionID: .toggleMusicPlayer,
+            title: "Toggle Music Player",
+            subtitle: "Show or hide frosted Now Playing popover (⇧⌘M)",
+            keywords: "music player audio ambient now playing"
+        ),
     ]
 
     private static let wordBoundarySeparators: Set<Character> = [

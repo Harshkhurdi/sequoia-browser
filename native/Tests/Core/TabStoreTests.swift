@@ -346,4 +346,309 @@ final class TabStoreTests: XCTestCase {
         XCTAssertEqual(result?.newlyActiveTabID, opener.id)
         XCTAssertEqual(store.activeTabID, opener.id)
     }
+
+    func testA78ClearClosedTabsRespectsSingleSpaceAndAllSpacesScope() {
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaceA = spaces[0].id
+        let spaceB = spaces[1].id
+        let spaceC = spaces[2].id
+        let store = TabStore(spaces: spaces)
+
+        let tabA = store.openNewTab(
+            in: .space(spaceA),
+            url: URL(string: "https://example.org/space-a")!,
+            title: "Space A Page"
+        )
+        let tabB = store.openNewTab(
+            in: .space(spaceB),
+            url: URL(string: "https://example.org/space-b")!,
+            title: "Space B Page"
+        )
+        let tabC = store.openNewTab(
+            in: .space(spaceC),
+            url: URL(string: "https://example.org/space-c")!,
+            title: "Space C Page"
+        )
+
+        store.closeTab(id: tabA.id)
+        store.closeTab(id: tabB.id)
+        store.closeTab(id: tabC.id)
+
+        XCTAssertEqual(store.closedTabs(inSpace: spaceA).count, 1)
+        XCTAssertEqual(store.closedTabs(inSpace: spaceB).count, 1)
+        XCTAssertEqual(store.closedTabs(inSpace: spaceC).count, 1)
+        XCTAssertTrue(store.canReopenClosedTab(inSpace: spaceA))
+        XCTAssertTrue(store.canReopenClosedTab(inSpace: spaceB))
+
+        // Clearing only Space A leaves Space B and Space C closed-tab stacks untouched.
+        store.clearClosedTabs(inSpace: spaceA)
+        XCTAssertTrue(store.closedTabs(inSpace: spaceA).isEmpty)
+        XCTAssertFalse(store.canReopenClosedTab(inSpace: spaceA))
+        XCTAssertNil(store.reopenLastClosedTab(in: spaceA))
+
+        XCTAssertEqual(store.closedTabs(inSpace: spaceB).count, 1)
+        XCTAssertEqual(store.closedTabs(inSpace: spaceB).first?.title, "Space B Page")
+        XCTAssertEqual(store.closedTabs(inSpace: spaceC).count, 1)
+        XCTAssertTrue(store.canReopenClosedTab(inSpace: spaceB))
+
+        // Clearing with `nil` clears every Space's closed-tab undo stack.
+        store.clearClosedTabs(inSpace: nil)
+        XCTAssertTrue(store.closedTabsBySpace.isEmpty)
+        XCTAssertTrue(store.closedTabs(inSpace: spaceB).isEmpty)
+        XCTAssertTrue(store.closedTabs(inSpace: spaceC).isEmpty)
+        XCTAssertFalse(store.canReopenClosedTab(inSpace: spaceB))
+        XCTAssertFalse(store.canReopenClosedTab(inSpace: spaceC))
+    }
+
+    func testA79ClosingSensitiveOrCredentialTabOmitsSecretsAndSanitizesAuthTitles() {
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaceA = spaces[0].id
+        let store = TabStore(spaces: spaces)
+
+        // 1. Embedded credentials URL must be completely omitted from closed-tab history.
+        let credentialTab = store.openNewTab(
+            in: .space(spaceA),
+            url: URL(string: "https://user:pass@example.org/secret")!,
+            title: "Secret Credentials"
+        )
+        store.closeTab(id: credentialTab.id)
+        XCTAssertTrue(
+            store.closedTabs(inSpace: spaceA).isEmpty,
+            "Credential-bearing URL must never enter closedTabsBySpace"
+        )
+
+        // 2. OAuth/SSO sensitive query parameters must be completely omitted from closed-tab history.
+        let oauthTab = store.openNewTab(
+            in: .space(spaceA),
+            url: URL(string: "https://example.org/oauth/callback?code=secret&id_token=jwt&state=xyz")!,
+            title: "Sign-in Callback"
+        )
+        store.closeTab(id: oauthTab.id)
+        XCTAssertTrue(
+            store.closedTabs(inSpace: spaceA).isEmpty,
+            "Auth-secret callback URL must never enter closedTabsBySpace"
+        )
+
+        // 3. Blank non-StartPage popup (`isStartPage == false, url == nil`) must not enter closed-tab history.
+        let blankPopup = store.openNewTab(
+            in: .space(spaceA),
+            url: nil,
+            title: "New Window",
+            isStartPage: false
+        )
+        store.closeTab(id: blankPopup.id)
+        XCTAssertTrue(store.closedTabs(inSpace: spaceA).isEmpty)
+
+        // 4. Clean URL with sensitive auth title (Bearer token / JWT / secret assignment) must sanitize title.
+        let bearerTitleTab = store.openNewTab(
+            in: .space(spaceA),
+            url: URL(string: "https://example.org/account")!,
+            title: "Account Bearer supersecrettoken12345"
+        )
+        store.closeTab(id: bearerTitleTab.id)
+
+        let jwtTitleTab = store.openNewTab(
+            in: .space(spaceA),
+            url: URL(string: "https://docs.example.org/profile")!,
+            title: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.signature"
+        )
+        store.closeTab(id: jwtTitleTab.id)
+
+        let closed = store.closedTabs(inSpace: spaceA)
+        XCTAssertEqual(closed.count, 2)
+        XCTAssertEqual(closed[0].url, URL(string: "https://example.org/account")!)
+        XCTAssertEqual(closed[0].title, "example.org")
+        XCTAssertFalse(closed[0].title.contains("supersecrettoken12345"))
+
+        XCTAssertEqual(closed[1].url, URL(string: "https://docs.example.org/profile")!)
+        XCTAssertEqual(closed[1].title, "docs.example.org")
+        XCTAssertFalse(closed[1].title.contains("eyJhbGci"))
+    }
+
+    func testA82InitWithClosedTabsPreservesValidBoundedStacksAndDropsUnknownSpaces() {
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaceA = spaces[0].id
+        let spaceB = spaces[1].id
+        let spaceC = spaces[2].id
+        let unknownSpaceID = UUID()
+
+        let oversizedStack = (1...30).map { index in
+            ClosedTabRecord(
+                title: "Tab \(index)",
+                url: URL(string: "https://example.org/item/\(index)")!,
+                spaceID: spaceA
+            )
+        }
+        let spaceBStack = [
+            ClosedTabRecord(
+                title: "Design One",
+                url: URL(string: "https://example.org/design/1")!,
+                spaceID: spaceB
+            ),
+            ClosedTabRecord(
+                title: "Design Two",
+                url: URL(string: "https://example.org/design/2")!,
+                spaceID: spaceB
+            ),
+        ]
+        let unknownStack = [
+            ClosedTabRecord(
+                title: "Orphaned",
+                url: URL(string: "https://example.org/orphan")!,
+                spaceID: unknownSpaceID
+            ),
+        ]
+
+        let store = TabStore(
+            spaces: spaces,
+            closedTabsBySpace: [
+                spaceA: oversizedStack,
+                spaceB: spaceBStack,
+                spaceC: [],
+                unknownSpaceID: unknownStack,
+            ]
+        )
+
+        let retainedA = store.closedTabs(inSpace: spaceA)
+        XCTAssertEqual(retainedA.count, TabStore.maxClosedTabsPerSpace)
+        XCTAssertEqual(retainedA.first?.title, "Tab 6", "Newest 25 entries must be retained when truncating")
+        XCTAssertEqual(retainedA.last?.title, "Tab 30")
+
+        XCTAssertEqual(store.closedTabs(inSpace: spaceB).map(\.title), ["Design One", "Design Two"])
+        XCTAssertNil(store.closedTabsBySpace[spaceC], "Empty closed-tab stacks should not be stored")
+        XCTAssertNil(store.closedTabsBySpace[unknownSpaceID], "Unknown Space IDs must be dropped")
+        XCTAssertEqual(Set(store.closedTabsBySpace.keys), [spaceA, spaceB])
+    }
+
+    func testPhase4CreateAndRenameSpaceValidateNamesAndManageSelection() {
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engSpace = spaces[0].id
+        let store = TabStore(spaces: spaces)
+
+        // Create a shared GlobalPin so we verify newly created Spaces receive a lazy mirror too.
+        let sharedTab = store.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "https://docs.swift.org")!,
+            title: "Swift Docs"
+        )
+        let sharedPin = store.shareTabPinAcrossSpaces(tabID: sharedTab.id)
+        XCTAssertNotNil(sharedPin)
+
+        // Empty or whitespace-only names are rejected.
+        XCTAssertNil(store.createSpace(name: "   \n ", dotColorHexDark: "#FB7185", dotColorHexLight: "#E11D48"))
+        XCTAssertEqual(store.spaces.count, 3)
+
+        // Create Space without activating -> stays on Engineering, spawns Start Page + lazy shared pin mirror.
+        let backgroundSpace = store.createSpace(
+            name: "  Research  ",
+            dotColorHexDark: "#FB7185",
+            dotColorHexLight: "#E11D48",
+            activate: false
+        )
+        XCTAssertNotNil(backgroundSpace)
+        XCTAssertEqual(backgroundSpace?.name, "Research")
+        XCTAssertEqual(backgroundSpace?.sortOrder, 3)
+        XCTAssertEqual(store.activeSpaceID, engSpace)
+        if let researchID = backgroundSpace?.id {
+            let researchTabs = store.tabs(inSpace: researchID)
+            XCTAssertTrue(researchTabs.contains(where: \.isStartPage))
+            XCTAssertTrue(researchTabs.contains(where: { $0.pinID == sharedPin?.id && $0.isPendingLazyLoad }))
+            XCTAssertNotNil(store.selectedTabBySpace[researchID])
+        }
+
+        // Create Space with activate = true -> switches activeSpaceID & activeTabID to its Start Page.
+        let activeNewSpace = store.createSpace(
+            name: "Personal",
+            dotColorHexDark: "#FBBF24",
+            dotColorHexLight: "#D97706",
+            activate: true
+        )
+        XCTAssertNotNil(activeNewSpace)
+        XCTAssertEqual(store.activeSpaceID, activeNewSpace?.id)
+        XCTAssertTrue(store.activeTab.isStartPage)
+        XCTAssertEqual(activeNewSpace?.sortOrder, 4)
+
+        // Rename validates non-empty name, unknown ID, and updates optional colors.
+        if let personalID = activeNewSpace?.id {
+            XCTAssertNil(store.renameSpace(id: personalID, newName: "   "))
+            XCTAssertNil(store.renameSpace(id: UUID(), newName: "Missing"))
+            let renamed = store.renameSpace(
+                id: personalID,
+                newName: "  Studio  ",
+                dotColorHexDark: "#22D3EE",
+                dotColorHexLight: "#0891B2"
+            )
+            XCTAssertEqual(renamed?.name, "Studio")
+            XCTAssertEqual(renamed?.dotColorHexDark, "#22D3EE")
+            XCTAssertEqual(renamed?.dotColorHexLight, "#0891B2")
+            XCTAssertEqual(store.spaces.first(where: { $0.id == personalID })?.name, "Studio")
+        }
+    }
+
+    func testPhase4DeleteSpaceProtectsLastSpaceSelectsDeterministicFallbackAndPreservesGlobalPins() {
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engSpace = spaces[0].id
+        let designSpace = spaces[1].id
+        let readingSpace = spaces[2].id
+        let store = TabStore(spaces: spaces)
+
+        let sharedTab = store.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "https://example.org/shared")!,
+            title: "Shared"
+        )
+        let globalPin = store.shareTabPinAcrossSpaces(tabID: sharedTab.id)
+        XCTAssertNotNil(globalPin)
+
+        let designWork = store.openNewTab(
+            in: .space(designSpace),
+            url: URL(string: "https://example.org/design-work")!,
+            title: "Design Work"
+        )
+        let designClosed = store.openNewTab(
+            in: .space(designSpace),
+            url: URL(string: "https://example.org/design-closed")!,
+            title: "Design Closed"
+        )
+        store.closeTab(id: designClosed.id)
+        XCTAssertEqual(store.closedTabs(inSpace: designSpace).count, 1)
+
+        // Delete active middle Space (Design, index 1) -> falls back to previous Space (Engineering, index 0).
+        store.selectTab(id: designWork.id)
+        XCTAssertEqual(store.activeSpaceID, designSpace)
+        let designDeletion = store.deleteSpace(id: designSpace)
+        XCTAssertNotNil(designDeletion)
+        XCTAssertEqual(designDeletion?.fallbackActiveSpaceID, engSpace)
+        XCTAssertTrue(designDeletion?.removedTabs.contains(where: { $0.id == designWork.id }) == true)
+        XCTAssertEqual(store.activeSpaceID, engSpace)
+        XCTAssertTrue(store.tabs(inSpace: designSpace).isEmpty)
+        XCTAssertNil(store.selectedTabBySpace[designSpace])
+        XCTAssertTrue(store.closedTabs(inSpace: designSpace).isEmpty)
+        XCTAssertEqual(store.spaces.map(\.id), [engSpace, readingSpace])
+        XCTAssertEqual(store.spaces.map(\.sortOrder), [0, 1])
+        XCTAssertEqual(store.globalPins, [globalPin!], "Deleting a Space must preserve globalPins")
+        XCTAssertTrue(store.tabs(inSpace: readingSpace).contains(where: { $0.pinID == globalPin?.id }))
+
+        // Deleting activeSpaceID while viewing a Private tab keeps Private tab active while updating activeSpaceID.
+        let privateTab = store.openNewTab(
+            in: .privateSession(UUID()),
+            url: URL(string: "https://example.org/private")!,
+            title: "Private",
+            activate: true
+        )
+        XCTAssertEqual(store.activeTabID, privateTab.id)
+        XCTAssertEqual(store.activeSpaceID, engSpace)
+
+        let engDeletion = store.deleteSpace(id: engSpace)
+        XCTAssertEqual(engDeletion?.fallbackActiveSpaceID, readingSpace)
+        XCTAssertEqual(store.activeSpaceID, readingSpace)
+        XCTAssertEqual(store.activeTabID, privateTab.id, "Deleting a normal Space must not eject user from Private tab")
+        XCTAssertEqual(store.spaces.map(\.id), [readingSpace])
+        XCTAssertEqual(store.spaces.map(\.sortOrder), [0])
+
+        // Last remaining Space cannot be deleted.
+        XCTAssertNil(store.deleteSpace(id: readingSpace))
+        XCTAssertEqual(store.spaces.count, 1)
+        XCTAssertEqual(store.spaces[0].id, readingSpace)
+    }
 }

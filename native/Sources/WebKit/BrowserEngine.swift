@@ -34,7 +34,7 @@ final class OnceCompletion<Value> {
 /// `BrowserSettings`, and WebKit navigation/UI delegates.
 @MainActor
 @Observable
-public final class BrowserEngine {
+public final class BrowserEngine: WebMediaCommandDispatching {
     public static let minimumZoom: Double = 0.5
     public static let maximumZoom: Double = 3.0
     public static let zoomStep: Double = 0.1
@@ -49,8 +49,16 @@ public final class BrowserEngine {
     public let urlResolver: URLResolving
     public let commandSearch: CommandSearching
     public let storage: BrowserStorageManaging
+    private let contentBlocker: ContentBlockingManaging
     public let downloadManager: DownloadManager
     public var settings: BrowserSettings
+
+    /// Phase 4 content-blocker compilation/protection status (strictly honest; never fabricates blocked counts).
+    public private(set) var contentBlockerStatus: ContentBlockerStatus
+
+    public var activeRuleSummary: ContentBlockerRuleSummary? { contentBlocker.activeRuleSummary }
+    public var isContentBlockerEnabled: Bool { settings.contentBlockerEnabled }
+    public var canDeleteSpace: Bool { tabStore.spaces.count > 1 }
 
     /// Surfaces storage initialization, recovery, or degraded temporary-session status (A03/A21/A30).
     public private(set) var storageAvailabilityState: StorageAvailabilityState
@@ -70,8 +78,30 @@ public final class BrowserEngine {
     /// Pending tab ID awaiting explicit user confirmation to promote into a cross-Space `GlobalPin` (A12).
     public var pendingSharePinConfirmationTabID: UUID?
 
-    /// Honest audio-control availability flag prior to Phase 5 (A28).
-    public var isTabAudioControlAvailable: Bool { false }
+    /// Phase 5 isolated-world web media bridge coordinator & 15-minute safe hibernation policy.
+    public let mediaBridgeCoordinator: MediaBridgeCoordinator
+    public let hibernationPolicy: TabHibernationPolicy
+
+    /// Validated per-tab web media snapshots keyed by tab UUID (observed for Music/Now Playing & tab indicators).
+    public private(set) var webMediaSnapshots: [UUID: WebMediaSnapshot] = [:]
+
+    /// Active Phase 5.1 automatic floating video player session (strictly scoped to current regular Space).
+    public private(set) var floatingVideoSession: FloatingVideoSession?
+
+    /// Returns the live source `WKWebView` for the active floating video ONLY when viewing a different
+    /// tab within the exact same browsing identity.
+    public var floatingVideoWebView: WKWebView? {
+        guard let session = floatingVideoSession,
+              session.sourceTabID != activeTabID,
+              session.identity == activeTab.identity
+        else {
+            return nil
+        }
+        return registry.existingWebView(for: session.sourceTabID)
+    }
+
+    /// Phase 5 audio-control availability backed by the isolated-world media bridge.
+    public var isTabAudioControlAvailable: Bool { true }
 
     /// Native Find in Page state backed by public `WKWebView.find(_:configuration:)`.
     public var findState: FindInPageState = FindInPageState()
@@ -103,6 +133,17 @@ public final class BrowserEngine {
     /// Phase 3 persistence hook fired when a Space's 6 editable Start Page favorite slots change.
     @ObservationIgnored
     public var onFavoritesChanged: (@MainActor (UUID, [FavoriteSlot]) -> Void)?
+
+    /// Phase 5 media bridge callbacks fired on validated snapshots and tab media clear events.
+    @ObservationIgnored
+    public var onWebMediaSnapshot: (@MainActor (WebMediaSnapshot) -> Void)?
+
+    @ObservationIgnored
+    public var onWebMediaCleared: (@MainActor (UUID) -> Void)?
+
+    /// Internal test hook fired whenever `sendMediaCommand(_:to:)` dispatches a command to a live tab.
+    @ObservationIgnored
+    internal var onMediaCommandDispatched: (@MainActor (MediaBridgeCommand, UUID) -> Void)?
 
     @ObservationIgnored
     private var delegateCoordinator: WebKitDelegateCoordinator?
@@ -200,6 +241,39 @@ public final class BrowserEngine {
     @ObservationIgnored
     private var historyCacheBySpace: [UUID: [HistoryRecord]] = [:]
 
+    /// Per-Space normalized hosts where content blocking is paused (persisted in SQLite for normal Spaces).
+    private var siteExceptionsBySpace: [UUID: Set<String>] = [:]
+
+    /// Per-private-session normalized hosts where content blocking is paused (strictly in-memory; never persisted).
+    private var privateSiteExceptionsBySession: [UUID: Set<String>] = [:]
+
+    /// Navigations held because initial content-blocker compilation failed (`.unavailable`) until explicit user decision.
+    private var pendingBlockedNavigationByTab: [UUID: URL] = [:]
+
+    @ObservationIgnored
+    private var deletedSpaceIDs: Set<UUID> = []
+
+    @ObservationIgnored
+    private var contentBlockerPrepareTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var pendingProtectedLoadTasksByTab: [UUID: Task<Void, Never>] = [:]
+
+    @ObservationIgnored
+    private var unprotectedAllowedHostByTab: [UUID: String] = [:]
+
+    @ObservationIgnored
+    private var appliedRulesStateByTab: [UUID: Bool] = [:]
+
+    @ObservationIgnored
+    private var suppressedAutoFloatTabIDs: Set<UUID> = []
+
+    @ObservationIgnored
+    private var floatingVideoEndedDismissTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var userSelectedMediaOrder: [UUID: Date] = [:]
+
     public init(
         runtime: RuntimeEnvironment = RuntimeEnvironment.detect(),
         tabStore: TabStore? = nil,
@@ -207,6 +281,7 @@ public final class BrowserEngine {
         urlResolver: URLResolving = URLResolver(),
         commandSearch: CommandSearching = CommandSearchEngine(),
         storage: BrowserStorageManaging = NoOpBrowserStorage(),
+        contentBlocker: ContentBlockingManaging = NoOpContentBlocker(status: .disabled),
         destinationChooser: DownloadDestinationChoosing? = nil,
         fileUploadChooser: FileUploadChoosing? = nil,
         settings: BrowserSettings = .default,
@@ -238,6 +313,8 @@ public final class BrowserEngine {
         self.urlResolver = urlResolver
         self.commandSearch = commandSearch
         self.storage = storage
+        self.contentBlocker = contentBlocker
+        self.contentBlockerStatus = settings.contentBlockerEnabled ? contentBlocker.status : .disabled
         self.storageAvailabilityState = resolvedStorageState
         self.sessionRestoreStatus = (resolvedStorageState == .initializing) ? .notStarted : .emptyInitial
         self.downloadManager = DownloadManager(
@@ -248,7 +325,36 @@ public final class BrowserEngine {
         self.fileUploadChooser = fileUploadChooser ?? SystemFileUploadChooser(runtime: runtime)
         self.settings = settings
         self.favoritesBySpace = initialFavorites
+        let mediaBridge = MediaBridgeCoordinator()
+        self.mediaBridgeCoordinator = mediaBridge
+        self.hibernationPolicy = TabHibernationPolicy()
         self.delegateCoordinator = WebKitDelegateCoordinator(engine: self)
+        if let concreteRegistry = resolvedRegistry as? WebViewRegistry {
+            concreteRegistry.mediaBridgeCoordinator = mediaBridge
+        }
+        mediaBridge.resolveTabContext = { [weak self] webView in
+            guard let self,
+                  let tabID = self.lookupTabID(for: webView),
+                  let tab = self.tabStore.tab(withID: tabID),
+                  let expectedWebView = self.registry.existingWebView(for: tabID)
+            else {
+                return nil
+            }
+            return (
+                context: MediaBridgeCoordinator.TabContext(
+                    tabID: tabID,
+                    identity: tab.identity,
+                    expectedURL: tab.url
+                ),
+                expectedWebView: expectedWebView
+            )
+        }
+        mediaBridge.onSnapshot = { [weak self] snapshot in
+            self?.handleValidatedMediaSnapshot(snapshot)
+        }
+        mediaBridge.onCleared = { [weak self] tabID in
+            self?.handleMediaBridgeCleared(for: tabID)
+        }
         self.downloadManager.onPersistenceError = { [weak self] message in
             self?.lastPersistenceError = message
         }
@@ -285,6 +391,11 @@ public final class BrowserEngine {
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            if self.settings.contentBlockerEnabled {
+                await self.prepareContentBlockerIfNeeded()
+            } else {
+                self.contentBlockerStatus = .disabled
+            }
             let state = await self.storage.initializeStorageIfNeeded()
             self.storageAvailabilityState = state
             self.databaseRecoveryNotice = state.recoveryNotice
@@ -371,15 +482,18 @@ public final class BrowserEngine {
             }
 
             // A80: Retry all still-current unresolved pre-termination engine write failures
-            // (pruning any whose scoped generation was invalidated by explicit clearing).
+            // (pruning any whose scoped generation was invalidated by explicit clearing or Space deletion).
             self.unresolvedPersistenceFailures = self.unresolvedPersistenceFailures.filter {
-                self.isWriteTokenCurrent($0.value.token)
+                let token = $0.value.token
+                let isDeletedSpace = token.spaceID.map { self.deletedSpaceIDs.contains($0) } ?? false
+                return !isDeletedSpace && self.isWriteTokenCurrent(token)
             }
 
             var collectedErrors: [String] = []
             let pendingEntries = Array(self.unresolvedPersistenceFailures)
             for (key, entry) in pendingEntries {
-                guard self.isWriteTokenCurrent(entry.token) else {
+                let isDeletedSpace = entry.token.spaceID.map { self.deletedSpaceIDs.contains($0) } ?? false
+                guard !isDeletedSpace, self.isWriteTokenCurrent(entry.token) else {
                     self.unresolvedPersistenceFailures.removeValue(forKey: key)
                     continue
                 }
@@ -489,6 +603,18 @@ public final class BrowserEngine {
         pendingSessionSaveTask = nil
         inFlightBootstrapTask?.cancel()
         inFlightBootstrapTask = nil
+        contentBlockerPrepareTask?.cancel()
+        contentBlockerPrepareTask = nil
+        for task in pendingProtectedLoadTasksByTab.values {
+            task.cancel()
+        }
+        pendingProtectedLoadTasksByTab.removeAll()
+        pendingBlockedNavigationByTab.removeAll()
+        unprotectedAllowedHostByTab.removeAll()
+        appliedRulesStateByTab.removeAll()
+        dismissFloatingVideo(pauseSource: false)
+        suppressedAutoFloatTabIDs.removeAll()
+        userSelectedMediaOrder.removeAll()
         downloadManager.cancelAllActiveDownloads()
 
         for tab in tabStore.tabs {
@@ -611,6 +737,7 @@ public final class BrowserEngine {
         url: String?
     ) {
         let targetSpaceID = spaceID ?? activeSpaceID
+        guard !deletedSpaceIDs.contains(targetSpaceID) else { return }
         var slots = favoritesBySpace[targetSpaceID] ?? FavoriteSlot.emptySlots(for: targetSpaceID)
         guard slots.indices.contains(slotIndex) else { return }
 
@@ -922,10 +1049,16 @@ public final class BrowserEngine {
 
         await refreshBookmarksAndFavorites(for: spaceID, expectedGeneration: expectedGeneration)
         let recent = (try? await storage.listRecentHistory(spaceID: spaceID, limit: 100)) ?? []
+        let exceptions = (try? await storage.listSiteExceptions(spaceID: spaceID)) ?? []
+        guard !deletedSpaceIDs.contains(spaceID) else { return }
         historyCacheBySpace[spaceID] = recent
+        siteExceptionsBySpace[spaceID] = Set(
+            exceptions.filter(\.isProtectionDisabled).compactMap { SiteProtectionException.normalizeHost($0.host) }
+        )
         if activeSpaceID == spaceID && metadataRefreshGeneration == expectedGeneration {
             recentHistoryForActiveSpace = recent
         }
+        reapplyContentRules(in: .space(spaceID))
         await downloadManager.loadNormalDownloads(for: spaceID)
     }
 
@@ -938,6 +1071,8 @@ public final class BrowserEngine {
         let bookmarks = try await storage.listBookmarks(spaceID: spaceID)
         let startFavorites = try await storage.listStartFavorites(spaceID: spaceID)
         let recent = try await storage.listRecentHistory(spaceID: spaceID, limit: 100)
+        let exceptions = try await storage.listSiteExceptions(spaceID: spaceID)
+        guard !deletedSpaceIDs.contains(spaceID) else { return }
 
         var slots = FavoriteSlot.emptySlots(for: spaceID)
         for favorite in startFavorites {
@@ -955,11 +1090,15 @@ public final class BrowserEngine {
         favoritesBySpace[spaceID] = slots
         bookmarksCacheBySpace[spaceID] = bookmarks
         historyCacheBySpace[spaceID] = recent
+        siteExceptionsBySpace[spaceID] = Set(
+            exceptions.filter(\.isProtectionDisabled).compactMap { SiteProtectionException.normalizeHost($0.host) }
+        )
 
         if activeSpaceID == spaceID && metadataRefreshGeneration == expectedGeneration {
             bookmarksForActiveSpace = bookmarks
             recentHistoryForActiveSpace = recent
         }
+        reapplyContentRules(in: .space(spaceID))
         await downloadManager.loadNormalDownloads(for: spaceID)
     }
 
@@ -970,6 +1109,7 @@ public final class BrowserEngine {
         let generation = expectedGeneration ?? metadataRefreshGeneration
         let bookmarks = (try? await storage.listBookmarks(spaceID: spaceID)) ?? []
         let startFavorites = (try? await storage.listStartFavorites(spaceID: spaceID)) ?? []
+        guard !deletedSpaceIDs.contains(spaceID) else { return }
 
         // A19: Always rebuild all 6 FavoriteSlots from authoritative storage even when empty.
         var slots = FavoriteSlot.emptySlots(for: spaceID)
@@ -1306,6 +1446,20 @@ public final class BrowserEngine {
             hasUnsavedNormalSessionChanges = true
         }
 
+        // Preload per-Space site protection exceptions BEFORE loading the foreground restored tab
+        // so paused hosts and active shields are accurate on the very first request.
+        var restoredExceptions: [UUID: Set<String>] = [:]
+        for space in restoredStore.spaces {
+            let rows = (try? await storage.listSiteExceptions(spaceID: space.id)) ?? []
+            let hosts = Set(
+                rows.filter(\.isProtectionDisabled).compactMap { SiteProtectionException.normalizeHost($0.host) }
+            )
+            if !hosts.isEmpty {
+                restoredExceptions[space.id] = hosts
+            }
+        }
+        self.siteExceptionsBySpace = restoredExceptions
+
         // Load ONLY the foreground active tab if it has a non-nil URL and no live WebView yet.
         let foregroundTab = self.activeTab
         if !foregroundTab.isStartPage,
@@ -1363,6 +1517,7 @@ public final class BrowserEngine {
         if scope.clearHistory { categoriesToInvalidate.append(.history) }
         if scope.clearBookmarksAndFavorites { categoriesToInvalidate.append(.bookmarksAndFavorites) }
         if scope.clearSavedTabsAndPins { categoriesToInvalidate.append(.sessionSnapshot) }
+        if scope.clearSiteExceptions { categoriesToInvalidate.append(.siteExceptions) }
         invalidateWrites(categories: categoriesToInvalidate, spaceID: targetSpaceID)
 
         if scope.clearSavedTabsAndPins || scope.clearSiteData {
@@ -1431,6 +1586,7 @@ public final class BrowserEngine {
             scope.clearHistory ? "browsing history" : nil,
             scope.clearDownloads ? "download records" : nil,
             scope.clearBookmarksAndFavorites ? "bookmarks and Start Page favorites" : nil,
+            scope.clearSiteExceptions ? "site protection exceptions" : nil,
             scope.clearSavedTabsAndPins ? "open/saved tabs and local pins" : nil,
         ].compactMap { $0 }
 
@@ -1456,6 +1612,10 @@ public final class BrowserEngine {
             if activeSpaceID == targetSpaceID {
                 bookmarksForActiveSpace = []
             }
+        }
+        if scope.clearSiteExceptions {
+            siteExceptionsBySpace.removeValue(forKey: targetSpaceID)
+            reapplyContentRules(in: .space(targetSpaceID))
         }
         if scope.clearSiteData {
             await registry.clearWebsiteData(for: .space(targetSpaceID))
@@ -1518,6 +1678,7 @@ public final class BrowserEngine {
         if scope.clearHistory { categoriesToInvalidate.append(.history) }
         if scope.clearBookmarksAndFavorites { categoriesToInvalidate.append(.bookmarksAndFavorites) }
         if scope.clearSavedTabsAndPins { categoriesToInvalidate.append(.sessionSnapshot) }
+        if scope.clearSiteExceptions { categoriesToInvalidate.append(.siteExceptions) }
         invalidateWrites(categories: categoriesToInvalidate, spaceID: nil)
 
         if scope.clearSavedTabsAndPins || scope.clearSiteData {
@@ -1573,6 +1734,7 @@ public final class BrowserEngine {
             scope.clearHistory ? "browsing history" : nil,
             scope.clearDownloads ? "download records" : nil,
             scope.clearBookmarksAndFavorites ? "bookmarks and Start Page favorites" : nil,
+            scope.clearSiteExceptions ? "site protection exceptions" : nil,
             scope.clearSavedTabsAndPins ? "open/saved tabs, local pins, and shared cross-Space pins" : nil,
         ].compactMap { $0 }
 
@@ -1598,6 +1760,10 @@ public final class BrowserEngine {
                 resetFavorites[space.id] = FavoriteSlot.emptySlots(for: space.id)
             }
             favoritesBySpace = resetFavorites
+        }
+        if scope.clearSiteExceptions {
+            siteExceptionsBySpace.removeAll()
+            reapplyContentRulesToAllLiveWebViews()
         }
         if scope.clearSiteData {
             for space in currentSpaces {
@@ -1771,6 +1937,9 @@ public final class BrowserEngine {
         token: ScopedWriteToken? = nil,
         operation: @escaping @Sendable () async throws -> Void
     ) {
+        if let spaceID, deletedSpaceIDs.contains(spaceID) {
+            return
+        }
         let expectedToken = token ?? captureWriteToken(category: category, spaceID: spaceID)
         pendingPersistenceCount += 1
         let previous = lastPersistenceTask
@@ -1783,7 +1952,11 @@ public final class BrowserEngine {
             if let previous {
                 await previous.value
             }
-            guard let self, !Task.isCancelled, self.isWriteTokenCurrent(expectedToken) else {
+            guard let self,
+                  !Task.isCancelled,
+                  self.isWriteTokenCurrent(expectedToken),
+                  spaceID.map({ !self.deletedSpaceIDs.contains($0) }) ?? true
+            else {
                 return
             }
             do {
@@ -2068,6 +2241,11 @@ public final class BrowserEngine {
         let tab = activeTab
         guard !tab.isStartPage else { return }
 
+        if pendingBlockedNavigationByTab[tab.id] != nil {
+            retryPendingProtectedNavigation()
+            return
+        }
+
         tabStore.updateTab(id: tab.id) { current in
             current.lastError = nil
             current.isWebContentTerminated = false
@@ -2081,6 +2259,7 @@ public final class BrowserEngine {
         }
 
         if let webView = registry.existingWebView(for: tab.id) {
+            applyContentRules(for: tab.id, targetURL: webView.url ?? tab.url)
             if webView.url != nil {
                 webView.reload()
             } else if let url = tab.url {
@@ -2095,6 +2274,11 @@ public final class BrowserEngine {
         let tab = activeTab
         guard !tab.isStartPage else { return }
 
+        if pendingBlockedNavigationByTab[tab.id] != nil {
+            retryPendingProtectedNavigation()
+            return
+        }
+
         tabStore.updateTab(id: tab.id) { current in
             current.lastError = nil
             current.isWebContentTerminated = false
@@ -2108,6 +2292,7 @@ public final class BrowserEngine {
         }
 
         if let webView = registry.existingWebView(for: tab.id) {
+            applyContentRules(for: tab.id, targetURL: webView.url ?? tab.url)
             if webView.url != nil {
                 webView.reloadFromOrigin()
             } else if let url = tab.url {
@@ -2128,6 +2313,10 @@ public final class BrowserEngine {
 
     public func retryFailedNavigation() {
         let tab = activeTab
+        if pendingBlockedNavigationByTab[tab.id] != nil {
+            retryPendingProtectedNavigation()
+            return
+        }
         let targetURL = tab.lastError?.failingURL ?? tab.url
         tabStore.updateTab(id: tab.id) { current in
             current.lastError = nil
@@ -2174,6 +2363,7 @@ public final class BrowserEngine {
         activate: Bool = true,
         isPendingLazyLoad: Bool = false
     ) -> BrowserTab {
+        let previousActive = activeTabID
         let targetIdentity = identity ?? activeTab.identity
         if activate {
             resetTransientTabState(dismissFindBar: true)
@@ -2198,6 +2388,10 @@ public final class BrowserEngine {
 
         recordPreRestoreUserActivity(tabID: created.id)
 
+        if activate {
+            handleActiveTabTransition(from: previousActive, to: activeTabID)
+        }
+
         if let validatedURL, !isPendingLazyLoad {
             loadValidatedURL(validatedURL, in: created.id)
         }
@@ -2217,15 +2411,19 @@ public final class BrowserEngine {
     @discardableResult
     public func switchToActivePrivateSession() -> BrowserTab? {
         guard tabStore.hasActivePrivateSession else { return nil }
+        let previousActive = activeTabID
         resetTransientTabState(dismissFindBar: true)
         let selected = tabStore.switchToActivePrivateSession()
+        handleActiveTabTransition(from: previousActive, to: activeTabID)
         ensureActiveTabLoadedIfPending()
         return selected
     }
 
     public func closeActivePrivateSession() {
         guard let sessionID = tabStore.activePrivateSessionID else { return }
+        let previousActive = activeTabID
         resetTransientTabState(dismissFindBar: true)
+        privateSiteExceptionsBySession.removeValue(forKey: sessionID)
         downloadManager.clearPrivateDownloads(for: sessionID)
         let removed = tabStore.closePrivateSession(sessionID: sessionID)
         for tab in removed {
@@ -2234,10 +2432,12 @@ public final class BrowserEngine {
         Task { @MainActor [weak self] in
             await self?.registry.destroyPrivateSession(sessionID)
         }
+        handleActiveTabTransition(from: previousActive, to: activeTabID)
         ensureActiveTabLoadedIfPending()
     }
 
     public func closeTab(id: UUID? = nil) {
+        let previousActive = activeTabID
         let targetID = id ?? activeTabID
         if targetID == activeTabID {
             resetTransientTabState(dismissFindBar: true)
@@ -2248,12 +2448,14 @@ public final class BrowserEngine {
         }
 
         if let emptiedSessionID = result.emptiedPrivateSessionID {
+            privateSiteExceptionsBySession.removeValue(forKey: emptiedSessionID)
             downloadManager.clearPrivateDownloads(for: emptiedSessionID)
             Task { @MainActor [weak self] in
                 await self?.registry.destroyPrivateSession(emptiedSessionID)
             }
         }
 
+        handleActiveTabTransition(from: previousActive, to: activeTabID)
         ensureActiveTabLoadedIfPending()
 
         if !result.closedTab.isPrivate {
@@ -2264,10 +2466,12 @@ public final class BrowserEngine {
     @discardableResult
     public func reopenClosedTab() -> BrowserTab? {
         guard !activeTab.isPrivate else { return nil }
+        let previousActive = activeTabID
         resetTransientTabState(dismissFindBar: true)
         guard let reopened = tabStore.reopenLastClosedTab(in: activeSpaceID) else {
             return nil
         }
+        handleActiveTabTransition(from: previousActive, to: activeTabID)
         if let url = reopened.url {
             loadValidatedURL(url, in: reopened.id)
         }
@@ -2277,12 +2481,14 @@ public final class BrowserEngine {
 
     @discardableResult
     public func duplicateTab(id: UUID? = nil) -> BrowserTab? {
+        let previousActive = activeTabID
         let targetID = id ?? activeTabID
         resetTransientTabState(dismissFindBar: true)
         guard let duplicated = tabStore.duplicateTab(id: targetID) else {
             return nil
         }
         recordPreRestoreUserActivity(tabID: duplicated.id)
+        handleActiveTabTransition(from: previousActive, to: activeTabID)
         if let url = duplicated.url {
             loadValidatedURL(url, in: duplicated.id)
         }
@@ -2368,6 +2574,7 @@ public final class BrowserEngine {
         guard tabStore.selectTab(id: id) != nil else { return }
         if previousActive != id {
             resetTransientTabState(dismissFindBar: true)
+            handleActiveTabTransition(from: previousActive, to: activeTabID)
         }
         ensureActiveTabLoadedIfPending()
         if !activeTab.isPrivate {
@@ -2380,6 +2587,7 @@ public final class BrowserEngine {
         guard tabStore.selectTabAtNumberKey(number) != nil else { return }
         if previousActive != activeTabID {
             resetTransientTabState(dismissFindBar: true)
+            handleActiveTabTransition(from: previousActive, to: activeTabID)
         }
         ensureActiveTabLoadedIfPending()
         if !activeTab.isPrivate {
@@ -2392,6 +2600,7 @@ public final class BrowserEngine {
         guard tabStore.selectNextTab() != nil else { return }
         if previousActive != activeTabID {
             resetTransientTabState(dismissFindBar: true)
+            handleActiveTabTransition(from: previousActive, to: activeTabID)
         }
         ensureActiveTabLoadedIfPending()
         if !activeTab.isPrivate {
@@ -2404,6 +2613,7 @@ public final class BrowserEngine {
         guard tabStore.selectPreviousTab() != nil else { return }
         if previousActive != activeTabID {
             resetTransientTabState(dismissFindBar: true)
+            handleActiveTabTransition(from: previousActive, to: activeTabID)
         }
         ensureActiveTabLoadedIfPending()
         if !activeTab.isPrivate {
@@ -2418,6 +2628,7 @@ public final class BrowserEngine {
         recordPreRestoreUserActivity(spaceID: spaceID)
         if previousSpace != spaceID || previousActive != activeTabID {
             resetTransientTabState(dismissFindBar: true)
+            handleActiveTabTransition(from: previousActive, to: activeTabID)
         }
         // A18: Immediately clear/swap active Space metadata to prevent stale cross-Space display.
         metadataRefreshGeneration &+= 1
@@ -2432,7 +2643,417 @@ public final class BrowserEngine {
 
     public func toggleMute(tabID: UUID? = nil) {
         let targetID = tabID ?? activeTabID
-        tabStore.toggleMute(tabID: targetID)
+        guard let currentTab = tabStore.tab(withID: targetID) else { return }
+        let newMuted = !currentTab.isMuted
+        tabStore.updateTab(id: targetID) { tab in
+            tab.isMuted = newMuted
+        }
+        sendMediaCommand(.setMuted(newMuted), to: targetID)
+    }
+
+    // MARK: - Phase 5 Web Media Bridge Dispatch & Safe 15-Minute Tab Hibernation
+
+    public func sendMediaCommand(_ command: MediaBridgeCommand, to tabID: UUID) {
+        guard let tab = tabStore.tab(withID: tabID),
+              !tab.isStartPage,
+              let webView = registry.existingWebView(for: tabID)
+        else {
+            return
+        }
+        if mediaBridgeCoordinator.dispatch(command, to: webView) {
+            onMediaCommandDispatched?(command, tabID)
+        }
+    }
+
+    internal func handleValidatedMediaSnapshot(_ snapshot: WebMediaSnapshot) {
+        guard tabStore.tab(withID: snapshot.tabID) != nil else {
+            return
+        }
+        webMediaSnapshots[snapshot.tabID] = snapshot
+        tabStore.updateTab(id: snapshot.tabID) { tab in
+            tab.isPlayingAudio = snapshot.isPlaying
+            tab.isMuted = snapshot.isMuted
+        }
+        handleFloatingVideoMediaSnapshot(snapshot)
+        onWebMediaSnapshot?(snapshot)
+    }
+
+    internal func handleMediaBridgeCleared(for tabID: UUID) {
+        clearWebMediaState(for: tabID, advanceGeneration: true, preservePayloadGenerationFloor: true)
+    }
+
+    private func clearWebMediaState(
+        for tabID: UUID,
+        advanceGeneration: Bool,
+        preservePayloadGenerationFloor: Bool = false
+    ) {
+        if floatingVideoSession?.sourceTabID == tabID {
+            dismissFloatingVideo(pauseSource: false)
+        }
+        if advanceGeneration {
+            _ = mediaBridgeCoordinator.resetForNewDocument(
+                for: tabID,
+                preservePayloadGenerationFloor: preservePayloadGenerationFloor
+            )
+        }
+        webMediaSnapshots.removeValue(forKey: tabID)
+        tabStore.updateTab(id: tabID) { tab in
+            tab.isPlayingAudio = false
+        }
+        onWebMediaCleared?(tabID)
+    }
+
+    // MARK: - Phase 5.1 Automatic Floating Video Player Coordinator & Controls
+
+    public func updateFloatingVideoSettings(_ transform: (inout FloatingVideoSettings) -> Void) {
+        updateSettings { current in
+            transform(&current.floatingVideo)
+            current.floatingVideo.preferredWidthPt = FloatingVideoSettings.clampedPreferredWidth(
+                current.floatingVideo.preferredWidthPt
+            )
+        }
+
+        if let session = floatingVideoSession {
+            if !settings.floatingVideo.autoShowOnTabSwitch {
+                dismissFloatingVideo(pauseSource: false)
+            } else if let sourceTab = tabStore.tab(withID: session.sourceTabID),
+                      !FloatingVideoEligibility.isEligibleURL(
+                          sourceTab.url,
+                          scope: settings.floatingVideo.websiteScope,
+                          allowLoopbackYouTubeFixture: runtime.isDisposableProfile
+                      )
+            {
+                dismissFloatingVideo(pauseSource: false)
+            }
+        }
+    }
+
+    public func resetFloatingVideoPositionAndSize() {
+        updateFloatingVideoSettings { $0.resetPositionAndSize() }
+    }
+
+    public func returnToFloatingVideoSourceTab() {
+        guard let sourceTabID = floatingVideoSession?.sourceTabID else { return }
+        selectTab(id: sourceTabID)
+    }
+
+    public func closeFloatingVideoPlayer() {
+        guard let session = floatingVideoSession else { return }
+        suppressedAutoFloatTabIDs.insert(session.sourceTabID)
+        dismissFloatingVideo(pauseSource: settings.floatingVideo.pauseOnClose)
+    }
+
+    public func toggleFloatingVideoPlayPause() {
+        guard let session = floatingVideoSession else { return }
+        if !session.isPlaying {
+            floatingVideoEndedDismissTask?.cancel()
+            floatingVideoEndedDismissTask = nil
+        }
+        sendMediaCommand(.togglePlayPause, to: session.sourceTabID)
+    }
+
+    public func toggleFloatingVideoMute() {
+        guard let session = floatingVideoSession else { return }
+        let nextMuted = !session.isMuted
+        floatingVideoSession?.isMuted = nextMuted
+        tabStore.updateTab(id: session.sourceTabID) { $0.isMuted = nextMuted }
+        sendMediaCommand(.setMuted(nextMuted), to: session.sourceTabID)
+    }
+
+    public func setFloatingVideoVolume(_ volume: Double) {
+        guard let session = floatingVideoSession, volume.isFinite, !volume.isNaN else { return }
+        let clamped = min(1.0, max(0.0, volume))
+        floatingVideoSession?.volume = clamped
+        floatingVideoSession?.isMuted = (clamped == 0)
+        tabStore.updateTab(id: session.sourceTabID) { $0.isMuted = (clamped == 0) }
+        sendMediaCommand(.setVolume(clamped), to: session.sourceTabID)
+    }
+
+    public func seekFloatingVideo(by deltaSeconds: Double) {
+        guard let session = floatingVideoSession,
+              session.canSeek,
+              deltaSeconds.isFinite,
+              !deltaSeconds.isNaN
+        else {
+            return
+        }
+        sendMediaCommand(.seekBy(deltaSeconds), to: session.sourceTabID)
+    }
+
+    public func seekFloatingVideo(to seconds: Double) {
+        guard let session = floatingVideoSession,
+              session.canSeek,
+              seconds.isFinite,
+              !seconds.isNaN
+        else {
+            return
+        }
+        sendMediaCommand(.seekTo(max(0.0, seconds)), to: session.sourceTabID)
+    }
+
+    public func requestFloatingVideoFullscreen() {
+        guard let session = floatingVideoSession else { return }
+        let sourceTabID = session.sourceTabID
+        selectTab(id: sourceTabID)
+        sendMediaCommand(.requestFullscreen, to: sourceTabID)
+    }
+
+    public func requestFloatingVideoSystemPiP() {
+        guard let session = floatingVideoSession else { return }
+        sendMediaCommand(.requestSystemPiP, to: session.sourceTabID)
+    }
+
+    public func dismissFloatingVideo(pauseSource: Bool = false) {
+        floatingVideoEndedDismissTask?.cancel()
+        floatingVideoEndedDismissTask = nil
+        guard let session = floatingVideoSession else { return }
+        floatingVideoSession = nil
+
+        if registry.existingWebView(for: session.sourceTabID) != nil {
+            sendMediaCommand(.exitFloatingPresentation, to: session.sourceTabID)
+            if pauseSource {
+                sendMediaCommand(.pause, to: session.sourceTabID)
+            }
+        }
+    }
+
+    private func handleActiveTabTransition(from previousTabID: UUID, to newActiveTabID: UUID) {
+        guard previousTabID != newActiveTabID else { return }
+
+        // 1. Returned to the floating video's source tab -> restore inline seamlessly.
+        if let current = floatingVideoSession, current.sourceTabID == newActiveTabID {
+            dismissFloatingVideo(pauseSource: false)
+            if let snap = webMediaSnapshots[newActiveTabID], snap.isPlaying {
+                suppressedAutoFloatTabIDs.remove(newActiveTabID)
+            }
+            return
+        }
+
+        // 2. Existing floating video session while navigating among other tabs or Spaces.
+        if let current = floatingVideoSession {
+            if activeTab.identity != current.identity {
+                // Strict privacy isolation: never float across Spaces or between Private and Normal sessions.
+                dismissFloatingVideo(pauseSource: false)
+                return
+            }
+            // Same Space: transfer ownership only if user just left a more recently user-selected eligible video tab.
+            if previousTabID != current.sourceTabID,
+               let candidate = makeEligibleFloatingSession(for: previousTabID)
+            {
+                let previousSelectedAt = userSelectedMediaOrder[previousTabID] ?? .distantPast
+                let currentSelectedAt = userSelectedMediaOrder[current.sourceTabID] ?? current.activatedAt
+                if previousSelectedAt >= currentSelectedAt {
+                    activateFloatingVideoSession(candidate)
+                }
+            }
+            return
+        }
+
+        // 3. No active floating video yet: evaluate previous tab for automatic activation.
+        if let candidate = makeEligibleFloatingSession(for: previousTabID) {
+            activateFloatingVideoSession(candidate)
+        }
+    }
+
+    private func makeEligibleFloatingSession(for tabID: UUID) -> FloatingVideoSession? {
+        guard settings.floatingVideo.autoShowOnTabSwitch else { return nil }
+        guard tabID != activeTabID,
+              let tab = tabStore.tab(withID: tabID),
+              !tab.isPrivate,
+              !tab.isStartPage,
+              tab.identity == activeTab.identity,
+              !suppressedAutoFloatTabIDs.contains(tabID),
+              let snapshot = webMediaSnapshots[tabID],
+              snapshot.hasVideo,
+              snapshot.isPlaying,
+              snapshot.isPrimaryCandidate,
+              !snapshot.isSystemPiP,
+              registry.existingWebView(for: tabID) != nil
+        else {
+            return nil
+        }
+
+        // Never auto-float muted autoplay previews that were not explicitly user-initiated.
+        let isMutedOrSilent = snapshot.isMuted || snapshot.volume <= 0.0001
+        if isMutedOrSilent && !snapshot.isUserInitiated {
+            return nil
+        }
+
+        // Do not auto-float an already ended video.
+        if !snapshot.isLive, let d = snapshot.duration, d > 0, snapshot.currentTime >= d - 0.25 {
+            return nil
+        }
+
+        guard FloatingVideoEligibility.isEligibleURL(
+            tab.url,
+            scope: settings.floatingVideo.websiteScope,
+            allowLoopbackYouTubeFixture: runtime.isDisposableProfile
+        ) else {
+            return nil
+        }
+
+        let safeTitle = snapshot.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? tab.title
+            : snapshot.title
+
+        return FloatingVideoSession(
+            sourceTabID: tab.id,
+            identity: tab.identity,
+            documentGeneration: snapshot.documentGeneration,
+            sourceOrigin: snapshot.origin,
+            title: safeTitle,
+            isPlaying: snapshot.isPlaying,
+            isMuted: snapshot.isMuted,
+            volume: snapshot.volume,
+            currentTime: snapshot.currentTime,
+            duration: snapshot.duration,
+            isLive: snapshot.isLive,
+            aspectRatio: FloatingVideoSession.clampedAspectRatio(snapshot.aspectRatio),
+            canControl: snapshot.canControl
+        )
+    }
+
+    private func activateFloatingVideoSession(_ session: FloatingVideoSession) {
+        if let previous = floatingVideoSession, previous.sourceTabID != session.sourceTabID {
+            dismissFloatingVideo(pauseSource: false)
+        }
+        floatingVideoEndedDismissTask?.cancel()
+        floatingVideoEndedDismissTask = nil
+        floatingVideoSession = session
+        sendMediaCommand(.enterFloatingPresentation, to: session.sourceTabID)
+    }
+
+    private func handleFloatingVideoMediaSnapshot(_ snapshot: WebMediaSnapshot) {
+        if snapshot.tabID == activeTabID
+            && snapshot.hasVideo
+            && snapshot.isPlaying
+            && snapshot.isPrimaryCandidate
+        {
+            userSelectedMediaOrder[snapshot.tabID] = Date()
+            suppressedAutoFloatTabIDs.remove(snapshot.tabID)
+        }
+
+        guard var session = floatingVideoSession, session.sourceTabID == snapshot.tabID else {
+            return
+        }
+
+        if snapshot.isSystemPiP || !snapshot.hasVideo {
+            dismissFloatingVideo(pauseSource: false)
+            return
+        }
+
+        session.title = snapshot.title
+        session.isPlaying = snapshot.isPlaying
+        session.isMuted = snapshot.isMuted
+        session.volume = snapshot.volume
+        session.currentTime = snapshot.currentTime
+        session.duration = snapshot.duration
+        session.isLive = snapshot.isLive
+        if let ratio = snapshot.aspectRatio {
+            session.aspectRatio = FloatingVideoSession.clampedAspectRatio(ratio)
+        }
+        session.canControl = snapshot.canControl
+        floatingVideoSession = session
+
+        if snapshot.isPlaying {
+            floatingVideoEndedDismissTask?.cancel()
+            floatingVideoEndedDismissTask = nil
+        } else if !snapshot.isLive,
+                  let dur = snapshot.duration, dur > 0,
+                  snapshot.currentTime >= dur - 0.35
+        {
+            let sourceTabID = session.sourceTabID
+            floatingVideoEndedDismissTask?.cancel()
+            floatingVideoEndedDismissTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(1200))
+                guard let self, !Task.isCancelled else { return }
+                if let current = self.floatingVideoSession,
+                   current.sourceTabID == sourceTabID,
+                   !current.isPlaying,
+                   !current.isLive,
+                   let activeDuration = current.duration, activeDuration > 0,
+                   current.currentTime >= activeDuration - 0.35
+                {
+                    self.dismissFloatingVideo(pauseSource: false)
+                }
+            }
+        }
+    }
+
+    public func evaluateTabHibernation(
+        now: Date = Date(),
+        autoEvictionEnabled: Bool = false,
+        verifiedIdleTabs: Set<UUID> = [],
+        unsavedFormTabs: Set<UUID> = [],
+        floatingVideoTabID: UUID? = nil
+    ) -> [TabHibernationEvaluation] {
+        let openerTabIDsWithLivePopups = Set(tabStore.tabs.compactMap(\.openerTabID))
+        let effectiveFloatingID = floatingVideoTabID ?? floatingVideoSession?.sourceTabID
+
+        return tabStore.tabs.map { tab in
+            let existingWebView = registry.existingWebView(for: tab.id)
+            let isCapturing = existingWebView.map {
+                $0.cameraCaptureState != .none || $0.microphoneCaptureState != .none
+            } ?? false
+            let hasActiveDownload = downloadManager.hasActiveDownloads(for: tab.identity)
+            let hasAuthPopup = (tab.openerTabID != nil) || openerTabIDsWithLivePopups.contains(tab.id)
+
+            let input = TabHibernationInput(
+                tab: tab,
+                isActiveTab: tab.id == activeTabID,
+                hasLiveWebView: existingWebView != nil,
+                mediaSnapshot: webMediaSnapshots[tab.id],
+                isCapturingCameraOrMicrophone: isCapturing,
+                hasActiveDownloadForIdentity: hasActiveDownload,
+                hasUnsavedFormInput: unsavedFormTabs.contains(tab.id),
+                hasActiveAuthPopupRelationship: hasAuthPopup,
+                isFloatingVideoSource: effectiveFloatingID == tab.id,
+                isActivityVerifiedIdle: verifiedIdleTabs.contains(tab.id),
+                autoEvictionEnabled: autoEvictionEnabled
+            )
+            return hibernationPolicy.evaluate(input, now: now)
+        }
+    }
+
+    /// Evicts ONLY tabs positively verified as safe & eligible by `TabHibernationPolicy`,
+    /// preserving URL, title, pins, order, zoom, and identity so revisiting reloads cleanly.
+    @discardableResult
+    public func runSafeTabHibernationSweep(
+        now: Date = Date(),
+        autoEvictionEnabled: Bool = false,
+        verifiedIdleTabs: Set<UUID> = [],
+        unsavedFormTabs: Set<UUID> = [],
+        floatingVideoTabID: UUID? = nil
+    ) -> [UUID] {
+        let evaluations = evaluateTabHibernation(
+            now: now,
+            autoEvictionEnabled: autoEvictionEnabled,
+            verifiedIdleTabs: verifiedIdleTabs,
+            unsavedFormTabs: unsavedFormTabs,
+            floatingVideoTabID: floatingVideoTabID
+        )
+
+        var evictedIDs: [UUID] = []
+        for evaluation in evaluations where evaluation.isEligibleForEviction {
+            guard let tab = tabStore.tab(withID: evaluation.tabID),
+                  !tab.isStartPage,
+                  tab.url != nil,
+                  registry.existingWebView(for: tab.id) != nil
+            else {
+                continue
+            }
+            teardownTabResources(for: tab.id)
+            tabStore.updateTab(id: tab.id) { current in
+                current.isPendingLazyLoad = true
+                current.isLoading = false
+                current.estimatedProgress = 0
+                current.isPlayingAudio = false
+                current.lastError = nil
+                current.isWebContentTerminated = false
+            }
+            evictedIDs.append(tab.id)
+        }
+        return evictedIDs
     }
 
     public func clearWebsiteData(for identity: BrowsingIdentity) async {
@@ -2445,6 +3066,531 @@ public final class BrowserEngine {
         guard tab.isPendingLazyLoad, let url = tab.url else { return }
         tabStore.updateTab(id: tab.id) { $0.isPendingLazyLoad = false }
         loadValidatedURL(url, in: tab.id)
+    }
+
+    // MARK: - Phase 4 Content Blocking & Per-Space / Private Site Exceptions
+
+    public func prepareContentBlockerIfNeeded() async {
+        if !settings.contentBlockerEnabled {
+            contentBlockerStatus = .disabled
+            reapplyContentRulesToAllLiveWebViews()
+            return
+        }
+        if let existingTask = contentBlockerPrepareTask {
+            await existingTask.value
+            return
+        }
+        contentBlockerStatus = .compiling
+        let blocker = self.contentBlocker
+        let task = Task { @MainActor [weak self] in
+            let resultingStatus = await blocker.prepareIfNeeded()
+            guard let self else { return }
+            if !self.settings.contentBlockerEnabled {
+                self.contentBlockerStatus = .disabled
+            } else {
+                self.contentBlockerStatus = resultingStatus
+                if resultingStatus.isActive {
+                    self.unprotectedAllowedHostByTab.removeAll()
+                }
+            }
+            self.reapplyContentRulesToAllLiveWebViews()
+        }
+        contentBlockerPrepareTask = task
+        await task.value
+        contentBlockerPrepareTask = nil
+    }
+
+    public func setContentBlockerEnabled(_ enabled: Bool) {
+        updateSettings { $0.contentBlockerEnabled = enabled }
+        if !enabled {
+            contentBlockerStatus = .disabled
+            reapplyContentRulesToAllLiveWebViews()
+            if let pendingURL = pendingBlockedNavigationByTab.removeValue(forKey: activeTabID) {
+                loadValidatedURL(pendingURL, in: activeTabID, allowUnprotectedWhenUnavailable: true)
+            } else if !activeTab.isStartPage && registry.existingWebView(for: activeTabID) != nil {
+                reload()
+            }
+            return
+        }
+
+        if contentBlocker.status.isActive && contentBlocker.compiledRuleList != nil {
+            contentBlockerStatus = contentBlocker.status
+            unprotectedAllowedHostByTab.removeAll()
+            reapplyContentRulesToAllLiveWebViews()
+            if !activeTab.isStartPage && registry.existingWebView(for: activeTabID) != nil {
+                reload()
+            }
+            return
+        }
+
+        contentBlockerStatus = .compiling
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.prepareContentBlockerIfNeeded()
+            if self.settings.contentBlockerEnabled,
+               self.contentBlockerStatus.isActive,
+               !self.activeTab.isStartPage,
+               self.registry.existingWebView(for: self.activeTabID) != nil
+            {
+                self.reload()
+            }
+        }
+    }
+
+    public func activeTabShieldState() -> ActiveTabShieldState {
+        let tab = activeTab
+        let pendingURL = pendingBlockedNavigationByTab[tab.id]
+        let effectiveURL = tab.isStartPage ? pendingURL : (tab.url ?? pendingURL)
+        let host = SiteProtectionException.normalizeHost(for: effectiveURL)
+        let isPaused = host.map { isProtectionPaused(for: $0, in: tab.identity) } ?? false
+        let isAwaitingDecision = pendingURL != nil
+            && settings.contentBlockerEnabled
+            && contentBlockerStatus.isUnavailable
+        let isApplying = !tab.isStartPage
+            && effectiveURL != nil
+            && !isAwaitingDecision
+            && shouldApplyRules(for: effectiveURL, identity: tab.identity)
+
+        return ActiveTabShieldState(
+            host: host,
+            isPrivate: tab.isPrivate,
+            globalEnabled: settings.contentBlockerEnabled,
+            isSitePaused: isPaused,
+            blockerStatus: settings.contentBlockerEnabled ? contentBlockerStatus : .disabled,
+            isApplyingToCurrentTab: isApplying,
+            isAwaitingInitialProtectionDecision: isAwaitingDecision
+        )
+    }
+
+    public func isProtectionPaused(for host: String, in identity: BrowsingIdentity) -> Bool {
+        guard let normalized = SiteProtectionException.normalizeHost(host) else {
+            return false
+        }
+        switch identity {
+        case .space(let spaceID):
+            return siteExceptionsBySpace[spaceID]?.contains(normalized) ?? false
+        case .privateSession(let sessionID):
+            return privateSiteExceptionsBySession[sessionID]?.contains(normalized) ?? false
+        }
+    }
+
+    public func toggleSiteProtectionForActiveTab() {
+        let tab = activeTab
+        let effectiveURL = tab.url ?? pendingBlockedNavigationByTab[tab.id]
+        guard let host = SiteProtectionException.normalizeHost(for: effectiveURL) else {
+            return
+        }
+        let currentlyPaused = isProtectionPaused(for: host, in: tab.identity)
+        setSiteProtectionPaused(!currentlyPaused, for: host, in: tab.identity)
+    }
+
+    public func setSiteProtectionPaused(_ paused: Bool, for host: String, in identity: BrowsingIdentity) {
+        guard let normalizedHost = SiteProtectionException.normalizeHost(host) else {
+            return
+        }
+
+        switch identity {
+        case .space(let spaceID):
+            guard !deletedSpaceIDs.contains(spaceID) else { return }
+            let storage = self.storage
+            if paused {
+                siteExceptionsBySpace[spaceID, default: []].insert(normalizedHost)
+                let exception = SiteProtectionException(
+                    spaceID: spaceID,
+                    host: normalizedHost,
+                    isProtectionDisabled: true
+                )
+                enqueuePersistenceWrite(
+                    category: .siteExceptions,
+                    spaceID: spaceID,
+                    failureKey: "site-exception:\(spaceID.uuidString):\(normalizedHost)"
+                ) {
+                    try await storage.upsertSiteException(exception)
+                }
+            } else {
+                siteExceptionsBySpace[spaceID]?.remove(normalizedHost)
+                if siteExceptionsBySpace[spaceID]?.isEmpty == true {
+                    siteExceptionsBySpace.removeValue(forKey: spaceID)
+                }
+                enqueuePersistenceWrite(
+                    category: .siteExceptions,
+                    spaceID: spaceID,
+                    failureKey: "site-exception:\(spaceID.uuidString):\(normalizedHost)"
+                ) {
+                    try await storage.deleteSiteException(spaceID: spaceID, host: normalizedHost)
+                }
+            }
+
+        case .privateSession(let sessionID):
+            // Strictly in-memory per private session — never persisted to SQLite, never touches normal Spaces.
+            if paused {
+                privateSiteExceptionsBySession[sessionID, default: []].insert(normalizedHost)
+            } else {
+                privateSiteExceptionsBySession[sessionID]?.remove(normalizedHost)
+                if privateSiteExceptionsBySession[sessionID]?.isEmpty == true {
+                    privateSiteExceptionsBySession.removeValue(forKey: sessionID)
+                }
+            }
+        }
+
+        reapplyContentRules(in: identity)
+
+        if activeTab.identity == identity {
+            let activeURL = activeTab.url ?? pendingBlockedNavigationByTab[activeTabID]
+            if SiteProtectionException.normalizeHost(for: activeURL) == normalizedHost {
+                if paused, let pendingURL = pendingBlockedNavigationByTab.removeValue(forKey: activeTabID) {
+                    loadValidatedURL(pendingURL, in: activeTabID, allowUnprotectedWhenUnavailable: true)
+                } else if !activeTab.isStartPage && registry.existingWebView(for: activeTabID) != nil {
+                    reload()
+                }
+            }
+        }
+    }
+
+    public func retryContentBlockerCompilation() {
+        Task { @MainActor [weak self] in
+            await self?.retryContentBlockerCompilationAsync(forTabID: nil)
+        }
+    }
+
+    public func retryPendingProtectedNavigation() {
+        let targetTabID = activeTabID
+        Task { @MainActor [weak self] in
+            await self?.retryContentBlockerCompilationAsync(forTabID: targetTabID)
+        }
+    }
+
+    public func proceedUnprotectedForPendingBlockedNavigation() {
+        let tabID = activeTabID
+        guard let pendingURL = pendingBlockedNavigationByTab.removeValue(forKey: tabID) else {
+            return
+        }
+        unprotectedAllowedHostByTab[tabID] = SiteProtectionException.normalizeHost(for: pendingURL) ?? "*"
+        tabStore.updateTab(id: tabID) { current in
+            current.lastError = nil
+            current.isWebContentTerminated = false
+        }
+        loadValidatedURL(pendingURL, in: tabID, allowUnprotectedWhenUnavailable: true)
+    }
+
+    public func siteExceptions(inSpace spaceID: UUID) -> [String] {
+        Array(siteExceptionsBySpace[spaceID] ?? []).sorted()
+    }
+
+    private func retryContentBlockerCompilationAsync(forTabID tabID: UUID?) async {
+        guard settings.contentBlockerEnabled else {
+            contentBlockerStatus = .disabled
+            reapplyContentRulesToAllLiveWebViews()
+            return
+        }
+        contentBlockerStatus = .compiling
+        let resultingStatus = await contentBlocker.retryCompilation()
+        if !settings.contentBlockerEnabled {
+            contentBlockerStatus = .disabled
+        } else {
+            contentBlockerStatus = resultingStatus
+            if resultingStatus.isActive {
+                unprotectedAllowedHostByTab.removeAll()
+            }
+        }
+        reapplyContentRulesToAllLiveWebViews()
+
+        if let tabID, let pendingURL = pendingBlockedNavigationByTab[tabID] {
+            if !settings.contentBlockerEnabled || contentBlockerStatus.isActive {
+                pendingBlockedNavigationByTab.removeValue(forKey: tabID)
+                loadValidatedURL(pendingURL, in: tabID)
+            } else if contentBlockerStatus.isUnavailable {
+                holdNavigationForUnavailableBlocker(url: pendingURL, in: tabID)
+            }
+        } else if contentBlockerStatus.isActive {
+            // Resume any held navigation on the active tab after a global retry succeeds.
+            if let pendingURL = pendingBlockedNavigationByTab.removeValue(forKey: activeTabID) {
+                loadValidatedURL(pendingURL, in: activeTabID)
+            }
+        }
+    }
+
+    private func shouldApplyRules(for url: URL?, identity: BrowsingIdentity) -> Bool {
+        guard settings.contentBlockerEnabled,
+              contentBlockerStatus.isActive,
+              contentBlocker.compiledRuleList != nil
+        else {
+            return false
+        }
+        if let host = SiteProtectionException.normalizeHost(for: url),
+           isProtectionPaused(for: host, in: identity)
+        {
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    private func applyContentRules(for tabID: UUID, targetURL: URL? = nil) -> Bool {
+        guard let tab = tabStore.tab(withID: tabID) else { return false }
+        let url = targetURL ?? tab.url
+        let shouldApply = shouldApplyRules(for: url, identity: tab.identity)
+        let previous = appliedRulesStateByTab[tabID]
+        appliedRulesStateByTab[tabID] = shouldApply
+        registry.applyContentRuleList(shouldApply ? contentBlocker.compiledRuleList : nil, to: tabID)
+        return previous != nil && previous != shouldApply
+    }
+
+    private func reapplyContentRules(in identity: BrowsingIdentity) {
+        for tab in tabStore.tabs(in: identity) {
+            if let webView = registry.existingWebView(for: tab.id) {
+                applyContentRules(for: tab.id, targetURL: webView.url ?? tab.url)
+            }
+        }
+    }
+
+    private func reapplyContentRulesToAllLiveWebViews() {
+        for tab in tabStore.tabs {
+            if let webView = registry.existingWebView(for: tab.id) {
+                applyContentRules(for: tab.id, targetURL: webView.url ?? tab.url)
+            }
+        }
+    }
+
+    private func isAllowedUnprotected(url: URL, identity: BrowsingIdentity, tabID: UUID) -> Bool {
+        let trimmed = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty || trimmed == "about:blank" {
+            return true
+        }
+        if let host = SiteProtectionException.normalizeHost(for: url) {
+            if isProtectionPaused(for: host, in: identity) {
+                return true
+            }
+            if let allowedHost = unprotectedAllowedHostByTab[tabID],
+               allowedHost == "*" || allowedHost == host
+            {
+                return true
+            }
+        } else if unprotectedAllowedHostByTab[tabID] == "*" {
+            return true
+        }
+        return false
+    }
+
+    private func holdNavigationForUnavailableBlocker(url: URL, in tabID: UUID) {
+        guard let existingTab = tabStore.tab(withID: tabID) else { return }
+        let wasOnStartPage = existingTab.isStartPage
+        pendingBlockedNavigationByTab[tabID] = url
+
+        let reasonText: String
+        if case .unavailable(let reason) = contentBlockerStatus {
+            reasonText = "Content blocking is unavailable (\(reason)). Retry protection or continue without protection."
+        } else {
+            reasonText = "Content blocking is unavailable. Retry protection or continue without protection."
+        }
+
+        tabStore.updateTab(id: tabID) { tab in
+            tab.isStartPage = false
+            tab.url = url
+            if wasOnStartPage {
+                tab.hasStartPageBackBoundary = true
+            }
+            tab.hasWebForwardFromStartPage = false
+            tab.isPendingLazyLoad = false
+            tab.isWebContentTerminated = false
+            tab.isLoading = false
+            tab.estimatedProgress = 0
+            if tab.title == "Start Page" || tab.title.isEmpty {
+                tab.title = urlResolver.displayDomain(for: url)
+            }
+            tab.lastError = TabErrorState(
+                message: reasonText,
+                failingURL: url,
+                isCertificateError: false,
+                errorCode: 0
+            )
+        }
+    }
+
+    // MARK: - Phase 4 Complete Spaces Lifecycle
+
+    @discardableResult
+    public func createSpace(
+        name: String,
+        colorPreset: SpaceColorPreset,
+        activate: Bool = true
+    ) -> BrowserSpace? {
+        let previousActive = activeTabID
+        guard let created = tabStore.createSpace(
+            name: name,
+            dotColorHexDark: colorPreset.darkHex,
+            dotColorHexLight: colorPreset.lightHex,
+            activate: activate
+        ) else {
+            return nil
+        }
+
+        favoritesBySpace[created.id] = FavoriteSlot.emptySlots(for: created.id)
+        bookmarksCacheBySpace[created.id] = []
+        historyCacheBySpace[created.id] = []
+        siteExceptionsBySpace[created.id] = []
+
+        if activate {
+            resetTransientTabState(dismissFindBar: true)
+            handleActiveTabTransition(from: previousActive, to: activeTabID)
+            metadataRefreshGeneration &+= 1
+            bookmarksForActiveSpace = []
+            recentHistoryForActiveSpace = []
+        }
+
+        let storage = self.storage
+        enqueuePersistenceWrite(
+            category: .sessionSnapshot,
+            spaceID: created.id,
+            failureKey: "space:\(created.id.uuidString)"
+        ) {
+            try await storage.upsertSpace(created)
+        }
+        notifyNormalSessionChanged()
+        return created
+    }
+
+    @discardableResult
+    public func renameSpace(
+        id: UUID,
+        newName: String,
+        colorPreset: SpaceColorPreset? = nil
+    ) -> Bool {
+        guard !deletedSpaceIDs.contains(id) else {
+            return false
+        }
+        guard let updated = tabStore.renameSpace(
+            id: id,
+            newName: newName,
+            dotColorHexDark: colorPreset?.darkHex,
+            dotColorHexLight: colorPreset?.lightHex
+        ) else {
+            return false
+        }
+
+        let storage = self.storage
+        enqueuePersistenceWrite(
+            category: .sessionSnapshot,
+            spaceID: id,
+            failureKey: "space:\(id.uuidString)"
+        ) {
+            try await storage.upsertSpace(updated)
+        }
+        notifyNormalSessionChanged()
+        return true
+    }
+
+    public func deletionSummary(forSpace spaceID: UUID) async -> SpaceDeletionSummary? {
+        guard tabStore.spaces.count > 1,
+              !deletedSpaceIDs.contains(spaceID),
+              let space = tabStore.spaces.first(where: { $0.id == spaceID })
+        else {
+            return nil
+        }
+
+        let spaceTabs = tabStore.tabs(inSpace: spaceID)
+        let localPinCount = spaceTabs.filter { $0.isPinned && $0.pinID == nil }.count
+        let dbCounts = (try? await storage.spaceDataCounts(spaceID: spaceID))
+            ?? (bookmarkCount: 0, historyCount: 0, downloadCount: 0, exceptionCount: 0)
+        let inMemoryExceptions = siteExceptionsBySpace[spaceID]?.count ?? 0
+
+        return SpaceDeletionSummary(
+            spaceID: spaceID,
+            spaceName: space.name,
+            openTabCount: spaceTabs.count,
+            localPinCount: localPinCount,
+            bookmarkCount: dbCounts.bookmarkCount,
+            historyCount: dbCounts.historyCount,
+            downloadCount: dbCounts.downloadCount,
+            exceptionCount: max(dbCounts.exceptionCount, inMemoryExceptions)
+        )
+    }
+
+    public func deleteSpaceConfirmed(id: UUID) async -> SpaceDeletionResult {
+        guard tabStore.spaces.count > 1,
+              !deletedSpaceIDs.contains(id),
+              let space = tabStore.spaces.first(where: { $0.id == id })
+        else {
+            let spaceName = tabStore.spaces.first(where: { $0.id == id })?.name ?? "Space"
+            let message = tabStore.spaces.count <= 1
+                ? "Cannot delete the last remaining Space."
+                : "Space no longer exists."
+            return SpaceDeletionResult(
+                spaceID: id,
+                spaceName: spaceName,
+                succeeded: false,
+                warningMessage: message
+            )
+        }
+
+        // Mark deleted and invalidate all queued writes for this Space BEFORE awaiting in-flight work.
+        deletedSpaceIDs.insert(id)
+        invalidateWrites(
+            categories: [.history, .bookmarksAndFavorites, .downloads, .sessionSnapshot, .siteExceptions],
+            spaceID: id
+        )
+        pendingSessionSaveTask?.cancel()
+        pendingSessionSaveTask = nil
+        if let inFlight = lastPersistenceTask {
+            await inFlight.value
+        }
+        downloadManager.clearNormalDownloadRecords(for: id)
+        await downloadManager.flushPendingPersistenceWrites()
+
+        let previousActiveTabID = activeTabID
+        guard let deletion = tabStore.deleteSpace(id: id) else {
+            return SpaceDeletionResult(
+                spaceID: id,
+                spaceName: space.name,
+                succeeded: false,
+                warningMessage: "Cannot delete the last remaining Space."
+            )
+        }
+
+        // Close all live WebViews for the deleted Space BEFORE removing its persistent WKWebsiteDataStore.
+        for tab in deletion.removedTabs {
+            teardownTabResources(for: tab.id)
+        }
+        favoritesBySpace.removeValue(forKey: id)
+        bookmarksCacheBySpace.removeValue(forKey: id)
+        historyCacheBySpace.removeValue(forKey: id)
+        siteExceptionsBySpace.removeValue(forKey: id)
+
+        if previousActiveTabID != activeTabID {
+            resetTransientTabState(dismissFindBar: true)
+            handleActiveTabTransition(from: previousActiveTabID, to: activeTabID)
+            ensureActiveTabLoadedIfPending()
+        }
+
+        await registry.removePersistentStore(forSpace: id)
+
+        var warnings: [String] = []
+        do {
+            try await storage.deleteSpace(
+                spaceID: id,
+                fallbackActiveSpaceID: deletion.fallbackActiveSpaceID
+            )
+        } catch {
+            warnings.append("Could not remove Space records from storage: \(error.localizedDescription)")
+        }
+
+        if storageAvailabilityState.isPersistent && sessionRestoreStatus.allowsSessionOverwrite {
+            do {
+                try await storage.saveSessionSnapshot(makeSessionSnapshot())
+            } catch {
+                warnings.append("Could not update saved session snapshot: \(error.localizedDescription)")
+            }
+        }
+
+        onSessionChanged?()
+        await refreshSpaceMetadata()
+
+        return SpaceDeletionResult(
+            spaceID: id,
+            spaceName: space.name,
+            succeeded: warnings.isEmpty,
+            warningMessage: warnings.isEmpty ? nil : warnings.joined(separator: " ")
+        )
     }
 
     // MARK: - Policy & Recovery (Exposed for Focused Unit Tests)
@@ -2483,6 +3629,7 @@ public final class BrowserEngine {
 
     /// Marks the tab as terminated so UI displays a visible reload recovery banner without auto-reloading.
     public func handleWebContentProcessTerminated(for tabID: UUID) {
+        clearWebMediaState(for: tabID, advanceGeneration: true)
         tabStore.updateTab(id: tabID) { tab in
             tab.isWebContentTerminated = true
             tab.isLoading = false
@@ -2493,6 +3640,7 @@ public final class BrowserEngine {
 
     private func navigateActiveTabToStartPage(preserveForward: Bool) {
         let tabID = activeTabID
+        clearWebMediaState(for: tabID, advanceGeneration: true)
         tabStore.updateTab(id: tabID) { tab in
             tab.isStartPage = true
             tab.url = nil
@@ -2508,10 +3656,72 @@ public final class BrowserEngine {
         }
     }
 
-    private func loadValidatedURL(_ url: URL, in tabID: UUID) {
+    private func loadValidatedURL(
+        _ url: URL,
+        in tabID: UUID,
+        allowUnprotectedWhenUnavailable: Bool = false
+    ) {
         guard let existingTab = tabStore.tab(withID: tabID) else { return }
         let wasOnStartPage = existingTab.isStartPage
         recordPreRestoreUserActivity(tabID: tabID)
+
+        pendingProtectedLoadTasksByTab.removeValue(forKey: tabID)?.cancel()
+        pendingBlockedNavigationByTab.removeValue(forKey: tabID)
+        if !allowUnprotectedWhenUnavailable {
+            unprotectedAllowedHostByTab.removeValue(forKey: tabID)
+        }
+
+        // First-request protection: if content blocking is enabled and still compiling, wait before
+        // sending the very first network request so rules attach before WebKit opens connections.
+        if settings.contentBlockerEnabled && contentBlockerStatus.isCompiling {
+            tabStore.updateTab(id: tabID) { tab in
+                tab.isStartPage = false
+                tab.url = url
+                if wasOnStartPage {
+                    tab.hasStartPageBackBoundary = true
+                }
+                tab.hasWebForwardFromStartPage = false
+                tab.isPendingLazyLoad = false
+                tab.isWebContentTerminated = false
+                tab.lastError = nil
+                tab.isLoading = true
+                tab.estimatedProgress = 0.05
+                if tab.title == "Start Page" || tab.title.isEmpty {
+                    tab.title = urlResolver.displayDomain(for: url)
+                }
+            }
+
+            pendingProtectedLoadTasksByTab[tabID] = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.prepareContentBlockerIfNeeded()
+                self.pendingProtectedLoadTasksByTab.removeValue(forKey: tabID)
+                guard !Task.isCancelled,
+                      let currentTab = self.tabStore.tab(withID: tabID),
+                      currentTab.url == url
+                else {
+                    return
+                }
+                if self.settings.contentBlockerEnabled,
+                   self.contentBlockerStatus.isUnavailable,
+                   !allowUnprotectedWhenUnavailable,
+                   !self.isAllowedUnprotected(url: url, identity: currentTab.identity, tabID: tabID)
+                {
+                    self.holdNavigationForUnavailableBlocker(url: url, in: tabID)
+                    return
+                }
+                self.performWebViewLoad(url, in: tabID)
+            }
+            return
+        }
+
+        if settings.contentBlockerEnabled,
+           contentBlockerStatus.isUnavailable,
+           !allowUnprotectedWhenUnavailable,
+           !isAllowedUnprotected(url: url, identity: existingTab.identity, tabID: tabID)
+        {
+            holdNavigationForUnavailableBlocker(url: url, in: tabID)
+            return
+        }
 
         tabStore.updateTab(id: tabID) { tab in
             tab.isStartPage = false
@@ -2530,8 +3740,13 @@ public final class BrowserEngine {
             }
         }
 
+        performWebViewLoad(url, in: tabID)
+    }
+
+    private func performWebViewLoad(_ url: URL, in tabID: UUID) {
         guard let updatedTab = tabStore.tab(withID: tabID) else { return }
         let webView = prepareWebView(for: updatedTab, inheritedConfiguration: nil)
+        applyContentRules(for: tabID, targetURL: url)
         webView.load(URLRequest(url: url))
     }
 
@@ -2559,6 +3774,8 @@ public final class BrowserEngine {
             }
         }
 
+        mediaBridgeCoordinator.attach(to: webView, tabID: tab.id)
+        applyContentRules(for: tab.id, targetURL: tab.url)
         return webView
     }
 
@@ -2626,6 +3843,12 @@ public final class BrowserEngine {
     }
 
     private func cleanupInternalStateOnly(for tabID: UUID) {
+        pendingProtectedLoadTasksByTab.removeValue(forKey: tabID)?.cancel()
+        pendingBlockedNavigationByTab.removeValue(forKey: tabID)
+        unprotectedAllowedHostByTab.removeValue(forKey: tabID)
+        appliedRulesStateByTab.removeValue(forKey: tabID)
+        suppressedAutoFloatTabIDs.remove(tabID)
+        userSelectedMediaOrder.removeValue(forKey: tabID)
         cancelPendingDialogs(for: tabID)
         invalidateObservers(for: tabID)
         if tabID == activeTabID {
@@ -2638,8 +3861,12 @@ public final class BrowserEngine {
             pendingSharePinConfirmationTabID = nil
         }
         if let webView = registry.existingWebView(for: tabID) {
+            mediaBridgeCoordinator.detach(from: webView, tabID: tabID)
             tabIDByWebView.removeValue(forKey: ObjectIdentifier(webView))
+        } else {
+            mediaBridgeCoordinator.clearState(for: tabID)
         }
+        clearWebMediaState(for: tabID, advanceGeneration: true)
         let staleKeys = tabIDByWebView.compactMap { key, value in
             value == tabID ? key : nil
         }
@@ -2731,7 +3958,88 @@ public final class BrowserEngine {
     ) {
         let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
         let policy = navigationPolicy(for: navigationAction.request.url, isMainFrame: isMainFrame)
-        completion.complete(with: policy)
+        guard policy == .allow else {
+            completion.complete(with: .cancel)
+            return
+        }
+
+        if isMainFrame, let tabID = lookupTabID(for: webView), let tab = tabStore.tab(withID: tabID) {
+            let targetURL = navigationAction.request.url
+            if settings.contentBlockerEnabled && contentBlockerStatus.isCompiling {
+                let dialogID = UUID()
+                let request = navigationAction.request
+                let task = Task { @MainActor [weak self, weak webView] in
+                    guard let self else {
+                        completion.cancel()
+                        return
+                    }
+                    await self.prepareContentBlockerIfNeeded()
+                    self.pendingDialogCancellations[tabID]?.removeValue(forKey: dialogID)
+                    guard !Task.isCancelled else {
+                        completion.cancel()
+                        return
+                    }
+                    if self.settings.contentBlockerEnabled,
+                       self.contentBlockerStatus.isUnavailable,
+                       let targetURL,
+                       !self.isAllowedUnprotected(url: targetURL, identity: tab.identity, tabID: tabID)
+                    {
+                        self.holdNavigationForUnavailableBlocker(url: targetURL, in: tabID)
+                        completion.complete(with: .cancel)
+                        return
+                    }
+                    let rulesChanged = self.applyContentRules(for: tabID, targetURL: targetURL)
+                    if rulesChanged,
+                       request.url != nil,
+                       (request.httpMethod ?? "GET").uppercased() == "GET",
+                       let webView
+                    {
+                        completion.complete(with: .cancel)
+                        Task { @MainActor [weak self, weak webView] in
+                            guard let self, let webView, self.tabStore.tab(withID: tabID) != nil else { return }
+                            _ = webView.load(request)
+                        }
+                        return
+                    }
+                    completion.complete(with: .allow)
+                }
+                pendingDialogCancellations[tabID, default: [:]][dialogID] = {
+                    task.cancel()
+                    completion.cancel()
+                }
+                return
+            }
+
+            if settings.contentBlockerEnabled,
+               contentBlockerStatus.isUnavailable,
+               let targetURL,
+               !isAllowedUnprotected(url: targetURL, identity: tab.identity, tabID: tabID)
+            {
+                holdNavigationForUnavailableBlocker(url: targetURL, in: tabID)
+                completion.complete(with: .cancel)
+                return
+            }
+
+            // Re-evaluate content rules on every main-frame navigation & redirect BEFORE allowing traffic.
+            // If rules toggled across a host transition (e.g. 302 redirect between protected & paused hosts),
+            // cancel the mid-flight GET and issue a clean fresh load so WebKit's WebContent process synchronizes
+            // both network blocking rules AND cosmetic stylesheets (`css-display-none`) cleanly.
+            let rulesChanged = applyContentRules(for: tabID, targetURL: targetURL)
+            if rulesChanged,
+               navigationAction.request.url != nil,
+               (navigationAction.request.httpMethod ?? "GET").uppercased() == "GET"
+            {
+                let request = navigationAction.request
+                completion.complete(with: .cancel)
+                Task { @MainActor [weak self, weak webView] in
+                    guard let self, let webView, self.tabStore.tab(withID: tabID) != nil else { return }
+                    _ = webView.load(request)
+                }
+                return
+            }
+        }
+
+        completion.complete(with: .allow)
     }
 
     fileprivate func handleDidStartProvisionalNavigation(for webView: WKWebView) {
@@ -2753,6 +4061,7 @@ public final class BrowserEngine {
 
     fileprivate func handleDidCommitNavigation(for webView: WKWebView) {
         guard let tabID = lookupTabID(for: webView) else { return }
+        clearWebMediaState(for: tabID, advanceGeneration: true)
         registry.recordCommittedLoad(for: tabID)
         syncObservedState(from: webView, for: tabID)
 
@@ -3031,6 +4340,7 @@ public final class BrowserEngine {
         // A20/A42: Preserve opener's exact `BrowsingIdentity`, `openerTabID`, AND WebKit's exact
         // supplied `configuration`, keeping `isStartPage = false` even for initially blank popups
         // (`window.open("", ...)`) so redirects, scripts, and `postMessage` work normally.
+        let previousActive = activeTabID
         resetTransientTabState(dismissFindBar: true)
         let popupTab = tabStore.openNewTab(
             in: openerTab.identity,
@@ -3041,6 +4351,7 @@ public final class BrowserEngine {
             openerTabID: openerTab.id
         )
         let popupWebView = prepareWebView(for: popupTab, inheritedConfiguration: configuration)
+        handleActiveTabTransition(from: previousActive, to: activeTabID)
 
         if !popupTab.isPrivate {
             notifyNormalSessionChanged()

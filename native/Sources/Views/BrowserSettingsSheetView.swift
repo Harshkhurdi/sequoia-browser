@@ -84,6 +84,18 @@ public struct BrowserSettingsSheetView: View {
                             .fill(theme.subtleDivider.color)
                             .frame(height: 1)
 
+                        videoPlaybackSection
+
+                        Rectangle()
+                            .fill(theme.subtleDivider.color)
+                            .frame(height: 1)
+
+                        spacesManagementSection
+
+                        Rectangle()
+                            .fill(theme.subtleDivider.color)
+                            .frame(height: 1)
+
                         privacyAndStorageSection
                     }
                     .padding(20)
@@ -608,19 +620,249 @@ public struct BrowserSettingsSheetView: View {
                 }
             }
 
-            // Quiet honest status row for Content Blocker (Phase 4)
-            HStack {
-                Text("Content Blocker")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(theme.textPrimary.opacity(0.9))
+            // Content Blocker toggle with honest status & retry when unavailable
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        Text("Content Blocker")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(theme.textPrimary.opacity(0.92))
 
-                Spacer()
+                        Text(engine.contentBlockerStatus.summaryLabel)
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(
+                                engine.contentBlockerStatus.isUnavailable
+                                    ? Color(hex: isDark ? "#F87171" : "#DC2626")
+                                    : theme.textSecondary
+                            )
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("sequoia.settings.contentBlockerStatus")
 
-                Text("Scheduled for Phase 4")
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(theme.textMuted)
+                        if let summary = engine.activeRuleSummary, engine.contentBlockerStatus.isActive {
+                            Text(
+                                summary.usingFallback
+                                    ? "Ruleset v\(summary.version) · Built-in fallback"
+                                    : (summary.compiledFromCache
+                                        ? "Ruleset v\(summary.version) · Cached store"
+                                        : "Ruleset v\(summary.version)")
+                            )
+                            .font(.system(size: 10, weight: .regular, design: .monospaced))
+                            .foregroundStyle(theme.textMuted)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    sequoiaToggleSwitch(
+                        isOn: engine.isContentBlockerEnabled,
+                        label: "Content Blocker",
+                        accessibilityID: "sequoia.settings.contentBlockerToggle"
+                    ) {
+                        engine.setContentBlockerEnabled(!engine.isContentBlockerEnabled)
+                    }
+                }
+
+                if engine.contentBlockerStatus.isUnavailable {
+                    Button {
+                        engine.retryContentBlockerCompilation()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("Retry Protection")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(accentForeground)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(radius.innerShape.fill(accentColor))
+                        .contentShape(radius.innerShape)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Retry Content Blocker compilation")
+                    .accessibilityIdentifier("sequoia.settings.contentBlockerRetry")
+                }
+
+                HStack(spacing: 6) {
+                    Image(systemName: "lock.shield")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(theme.textMuted)
+                        .accessibilityHidden(true)
+
+                    Text("Domain user scripts: Disabled by default for security.")
+                        .font(.system(size: 10.5, weight: .regular))
+                        .foregroundStyle(theme.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityIdentifier("sequoia.settings.domainUserScriptsNote")
             }
+            .padding(10)
+            .background(radius.innerShape.fill(theme.cardFill.color))
+            .overlay(radius.innerShape.strokeBorder(theme.cardBorder.color, lineWidth: 1))
         }
+    }
+
+    // MARK: - Video Playback Section (Phase 5.1 Automatic Floating Video)
+
+    private var videoPlaybackSection: some View {
+        let video = settings.floatingVideo
+        let geometrySummary = "\(video.preferredCorner.displayName) · \(Int(round(video.preferredWidthPt))) pt"
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Video Playback")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(theme.textPrimary.opacity(0.92))
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 12) {
+                    Text("Automatically show floating video when switching tabs")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.textPrimary.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 4)
+
+                    sequoiaToggleSwitch(
+                        isOn: video.autoShowOnTabSwitch,
+                        label: "Automatically show floating video when switching tabs",
+                        accessibilityID: "sequoia.settings.floatingVideo.autoShow"
+                    ) {
+                        engine.updateFloatingVideoSettings { $0.autoShowOnTabSwitch.toggle() }
+                    }
+                }
+
+                Rectangle()
+                    .fill(theme.subtleDivider.color)
+                    .frame(height: 1)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Floating video website scope")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.textPrimary.opacity(0.9))
+
+                    segmentedControl(
+                        options: FloatingVideoWebsiteScope.allCases.map { ($0, $0.displayName, nil) },
+                        selection: video.websiteScope,
+                        accessibilityPrefix: "sequoia.settings.floatingVideo.scope"
+                    ) { chosenScope in
+                        engine.updateFloatingVideoSettings { $0.websiteScope = chosenScope }
+                    }
+                    .accessibilityIdentifier("sequoia.settings.floatingVideo.scope")
+                }
+
+                Rectangle()
+                    .fill(theme.subtleDivider.color)
+                    .frame(height: 1)
+
+                HStack(alignment: .center, spacing: 12) {
+                    Text("Remember player size and position")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.textPrimary.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 4)
+
+                    sequoiaToggleSwitch(
+                        isOn: video.rememberSizeAndPosition,
+                        label: "Remember player size and position",
+                        accessibilityID: "sequoia.settings.floatingVideo.rememberPosition"
+                    ) {
+                        engine.updateFloatingVideoSettings { $0.rememberSizeAndPosition.toggle() }
+                    }
+                }
+
+                HStack(alignment: .center, spacing: 12) {
+                    Text("Pause video when closing floating player")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.textPrimary.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 4)
+
+                    sequoiaToggleSwitch(
+                        isOn: video.pauseOnClose,
+                        label: "Pause video when closing floating player",
+                        accessibilityID: "sequoia.settings.floatingVideo.pauseOnClose"
+                    ) {
+                        engine.updateFloatingVideoSettings { $0.pauseOnClose.toggle() }
+                    }
+                }
+
+                Rectangle()
+                    .fill(theme.subtleDivider.color)
+                    .frame(height: 1)
+
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Player Placement")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
+                        Text(geometrySummary)
+                            .font(.system(size: 10.5, weight: .regular, design: .monospaced))
+                            .foregroundStyle(theme.textMuted)
+                            .accessibilityIdentifier("sequoia.settings.floatingVideo.summary")
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        engine.resetFloatingVideoPositionAndSize()
+                    } label: {
+                        Text("Reset Floating Player Position & Size")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(theme.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5.5)
+                            .background(radius.innerShape.fill(theme.controlFill.color))
+                            .overlay(radius.innerShape.strokeBorder(theme.controlBorder.color, lineWidth: 1))
+                            .contentShape(radius.innerShape)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Reset Floating Player Position and Size")
+                    .accessibilityIdentifier("sequoia.settings.floatingVideo.reset")
+                }
+            }
+            .padding(10)
+            .background(radius.innerShape.fill(theme.cardFill.color))
+            .overlay(radius.innerShape.strokeBorder(theme.cardBorder.color, lineWidth: 1))
+
+            Text("Automatic floating video stays disabled in Private Browsing by default. Only corner and size preferences are saved locally.")
+                .font(.system(size: 10.5))
+                .foregroundStyle(theme.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("sequoia.settings.floatingVideo.caption")
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sequoia.settings.videoPlaybackSection")
+    }
+
+    // MARK: - Manage Spaces Section (Accessible in All Layouts)
+
+    private var spacesManagementSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Manage Spaces")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary.opacity(0.92))
+                    Text("Create, rename, switch, or safely delete isolated Spaces.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.textSecondary)
+                }
+                Spacer(minLength: 4)
+            }
+
+            SpaceManagementContentView(
+                engine: engine,
+                isDark: isDark,
+                compactEmbedded: true
+            )
+            .padding(10)
+            .background(radius.innerShape.fill(theme.cardFill.color))
+            .overlay(radius.innerShape.strokeBorder(theme.cardBorder.color, lineWidth: 1))
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sequoia.settings.spacesSection")
     }
 
     // MARK: - Privacy & Storage Section (A04 / A05 Scoped Data Clearing)
@@ -656,6 +898,11 @@ public struct BrowserSettingsSheetView: View {
                     title: "Bookmarks & Start Page Favorites",
                     isOn: $clearingScope.clearBookmarksAndFavorites,
                     accessibilityID: "sequoia.settings.scope.bookmarks"
+                )
+                scopeToggleRow(
+                    title: "Site Protection Exceptions",
+                    isOn: $clearingScope.clearSiteExceptions,
+                    accessibilityID: "sequoia.settings.scope.siteExceptions"
                 )
                 VStack(alignment: .leading, spacing: 3) {
                     scopeToggleRow(

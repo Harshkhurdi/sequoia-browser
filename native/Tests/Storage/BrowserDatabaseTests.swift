@@ -2141,4 +2141,388 @@ final class BrowserDatabaseTests: XCTestCase {
         try FileManager.default.removeItem(at: isolatedDir)
         XCTAssertFalse(FileManager.default.fileExists(atPath: isolatedDir.path))
     }
+
+    // MARK: - 25. Phase 4: v4 Migration, Site Exceptions CRUD, Isolation & Scoped Clearing
+
+    func testV4MigrationSiteExceptionsCRUDIsolationAndScopedClearing() async throws {
+        let dbURL = makeDatabaseURL(name: "phase4-site-exceptions.sqlite")
+        let engID = BrowserSpace.engineeringID
+        let designID = BrowserSpace.designID
+
+        do {
+            let db = track(try BrowserDatabase(databaseURL: dbURL))
+
+            // Verify v4 table and index exist.
+            let tableExists: Int? = try await db.executeTestRead { rawDB in
+                try Int.fetchOne(
+                    rawDB,
+                    sql: "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'site_exceptions'"
+                )
+            }
+            let indexExists: Int? = try await db.executeTestRead { rawDB in
+                try Int.fetchOne(
+                    rawDB,
+                    sql: "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_site_exceptions_space'"
+                )
+            }
+            XCTAssertEqual(tableExists, 1)
+            XCTAssertEqual(indexExists, 1)
+
+            // Upsert with mixed case + trailing dot normalizes host cleanly.
+            let engExceptionA = SiteProtectionException(
+                spaceID: engID,
+                host: "Example.ORG.",
+                isProtectionDisabled: true,
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_100)
+            )
+            let engExceptionB = SiteProtectionException(
+                spaceID: engID,
+                host: "docs.swift.org",
+                isProtectionDisabled: true,
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_200)
+            )
+            let designException = SiteProtectionException(
+                spaceID: designID,
+                host: "example.org",
+                isProtectionDisabled: true,
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_300)
+            )
+
+            try await db.upsertSiteException(engExceptionA)
+            try await db.upsertSiteException(engExceptionB)
+            try await db.upsertSiteException(designException)
+
+            // Update existing exception in place (ON CONFLICT(spaceId, host)).
+            let updatedEngA = SiteProtectionException(
+                spaceID: engID,
+                host: "example.org",
+                isProtectionDisabled: false,
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_400)
+            )
+            try await db.upsertSiteException(updatedEngA)
+
+            let engList = try await db.listSiteExceptions(spaceID: engID)
+            XCTAssertEqual(engList.map(\.host), ["docs.swift.org", "example.org"])
+            XCTAssertEqual(engList.first(where: { $0.host == "example.org" })?.isProtectionDisabled, false)
+
+            // Space isolation: Design Space exception remains untouched.
+            let designList = try await db.listSiteExceptions(spaceID: designID)
+            XCTAssertEqual(designList.map(\.host), ["example.org"])
+            XCTAssertEqual(designList.first?.isProtectionDisabled, true)
+
+            // Invalid/empty host is rejected.
+            do {
+                try await db.upsertSiteException(
+                    SiteProtectionException(spaceID: engID, host: "   ", isProtectionDisabled: true)
+                )
+                XCTFail("Expected invalid host to throw BrowserDatabaseError.invalidRecord")
+            } catch let error as BrowserDatabaseError {
+                XCTAssertEqual(error.failureKind, .migrationOrSchemaFailure)
+            }
+
+            // Unknown/private UUID cannot bypass foreign keys into site_exceptions.
+            do {
+                try await db.upsertSiteException(
+                    SiteProtectionException(spaceID: UUID(), host: "private.example.org", isProtectionDisabled: true)
+                )
+                XCTFail("Expected foreign key constraint failure for unknown/private Space UUID")
+            } catch {
+                // Expected SQLite foreign key violation.
+            }
+
+            // Delete single host strictly scoped to spaceID.
+            try await db.deleteSiteException(spaceID: engID, host: "EXAMPLE.ORG.")
+            let engAfterDelete = try await db.listSiteExceptions(spaceID: engID)
+            XCTAssertEqual(engAfterDelete.map(\.host), ["docs.swift.org"])
+            let designAfterEngDelete = try await db.listSiteExceptions(spaceID: designID)
+            XCTAssertEqual(designAfterEngDelete.map(\.host), ["example.org"])
+
+            // clearSpaceData with clearSiteExceptions == false preserves exceptions.
+            try await db.clearSpaceData(
+                spaceID: engID,
+                scope: DataClearingScope(
+                    clearHistory: true,
+                    clearSiteData: false,
+                    clearDownloads: false,
+                    clearBookmarksAndFavorites: false,
+                    clearSavedTabsAndPins: false,
+                    clearSiteExceptions: false
+                )
+            )
+            let engPreserved = try await db.listSiteExceptions(spaceID: engID)
+            XCTAssertEqual(engPreserved.map(\.host), ["docs.swift.org"])
+
+            // clearSpaceData with clearSiteExceptions == true clears ONLY that Space's exceptions.
+            try await db.clearSpaceData(
+                spaceID: engID,
+                scope: DataClearingScope(
+                    clearHistory: false,
+                    clearSiteData: false,
+                    clearDownloads: false,
+                    clearBookmarksAndFavorites: false,
+                    clearSavedTabsAndPins: false,
+                    clearSiteExceptions: true
+                )
+            )
+            let engCleared = try await db.listSiteExceptions(spaceID: engID)
+            XCTAssertTrue(engCleared.isEmpty)
+            let designStillPresent = try await db.listSiteExceptions(spaceID: designID)
+            XCTAssertEqual(designStillPresent.map(\.host), ["example.org"])
+
+            try await db.closeStorage()
+        }
+
+        // Reopen and verify Design Space exception survived reopen, then clearAllNormalData clears it.
+        do {
+            let db2 = track(try BrowserDatabase(databaseURL: dbURL))
+            let reopenedDesign = try await db2.listSiteExceptions(spaceID: designID)
+            XCTAssertEqual(reopenedDesign.map(\.host), ["example.org"])
+
+            try await db2.clearAllNormalData(
+                scope: DataClearingScope(
+                    clearHistory: false,
+                    clearSiteData: false,
+                    clearDownloads: false,
+                    clearBookmarksAndFavorites: false,
+                    clearSavedTabsAndPins: false,
+                    clearSiteExceptions: true
+                )
+            )
+            let designAfterAllClear = try await db2.listSiteExceptions(spaceID: designID)
+            XCTAssertTrue(designAfterAllClear.isEmpty)
+            try await db2.closeStorage()
+        }
+    }
+
+    // MARK: - 26. Phase 4: Upsert Space Creates, Renames & Persists Across Reopen
+
+    func testUpsertSpaceCreatesRenamesAndPersistsAcrossReopen() async throws {
+        let dbURL = makeDatabaseURL(name: "phase4-upsert-space.sqlite")
+        let customSpaceID = UUID()
+        let createdSpace = BrowserSpace(
+            id: customSpaceID,
+            name: "Research",
+            dotColorHexDark: "#22D3EE",
+            dotColorHexLight: "#0891B2",
+            sortOrder: 3
+        )
+        let renamedSpace = BrowserSpace(
+            id: customSpaceID,
+            name: "Deep Research",
+            dotColorHexDark: "#FB7185",
+            dotColorHexLight: "#E11D48",
+            sortOrder: 4
+        )
+
+        do {
+            let db1 = track(try BrowserDatabase(databaseURL: dbURL))
+            try await db1.upsertSpace(createdSpace)
+
+            // Reject blank Space names.
+            do {
+                try await db1.upsertSpace(
+                    BrowserSpace(
+                        id: UUID(),
+                        name: "   ",
+                        dotColorHexDark: "#FFFFFF",
+                        dotColorHexLight: "#000000",
+                        sortOrder: 5
+                    )
+                )
+                XCTFail("Expected empty Space name to throw")
+            } catch let error as BrowserDatabaseError {
+                XCTAssertEqual(error.failureKind, .migrationOrSchemaFailure)
+            }
+
+            // Rename & update color preset in place.
+            try await db1.upsertSpace(renamedSpace)
+            try await db1.upsertSiteException(
+                SiteProtectionException(spaceID: customSpaceID, host: "research.example.org")
+            )
+
+            let customTab = SavedTabRecord(
+                id: UUID(),
+                spaceID: customSpaceID,
+                title: "Research Start",
+                url: nil,
+                sortOrder: 0
+            )
+            let snapshot = SessionSnapshot(
+                spaces: BrowserSpace.defaultSeeds + [renamedSpace],
+                globalPins: [],
+                savedTabs: [customTab],
+                selectedTabBySpace: [customSpaceID: customTab.id],
+                activeSpaceID: customSpaceID
+            )
+            try await db1.saveSessionSnapshot(snapshot)
+            try await db1.closeStorage()
+        }
+
+        do {
+            let db2 = track(try BrowserDatabase(databaseURL: dbURL))
+            let rawLoaded = try await db2.loadSessionSnapshot()
+            let loaded = try XCTUnwrap(rawLoaded)
+            XCTAssertEqual(loaded.activeSpaceID, customSpaceID)
+            let restoredCustom = try XCTUnwrap(loaded.spaces.first(where: { $0.id == customSpaceID }))
+            XCTAssertEqual(restoredCustom, renamedSpace)
+
+            let restoredExceptions = try await db2.listSiteExceptions(spaceID: customSpaceID)
+            XCTAssertEqual(restoredExceptions.map(\.host), ["research.example.org"])
+            try await db2.closeStorage()
+        }
+    }
+
+    // MARK: - 27. Phase 4: Atomic Space Deletion, FTS Cleanup, Global Pin Preservation & Last-Space Guard
+
+    func testDeleteSpaceCleansFTSBeforeCascadePreservesOtherSpacesAndGlobalPinsAndRefusesLastSpace() async throws {
+        let dbURL = makeDatabaseURL(name: "phase4-delete-space.sqlite")
+        let managed = track(ManagedBrowserStorage(databaseURL: dbURL))
+        let initState = await managed.initializeStorageIfNeeded()
+        XCTAssertEqual(initState, .ready)
+
+        let engID = BrowserSpace.engineeringID
+        let designID = BrowserSpace.designID
+        let readingID = BrowserSpace.readingID
+
+        let sharedPin = GlobalPin(id: UUID(), url: "https://webkit.org/", title: "WebKit", sortOrder: 0)
+        let engTab = SavedTabRecord(
+            id: UUID(),
+            spaceID: engID,
+            pinID: sharedPin.id,
+            title: "WebKit",
+            url: sharedPin.url,
+            sortOrder: 0
+        )
+        let designTab = SavedTabRecord(
+            id: UUID(),
+            spaceID: designID,
+            pinID: sharedPin.id,
+            title: "WebKit",
+            url: sharedPin.url,
+            sortOrder: 0
+        )
+        let readingTab = SavedTabRecord(
+            id: UUID(),
+            spaceID: readingID,
+            title: "Start Page",
+            url: nil,
+            sortOrder: 0
+        )
+
+        try await managed.saveSessionSnapshot(
+            SessionSnapshot(
+                spaces: BrowserSpace.defaultSeeds,
+                globalPins: [sharedPin],
+                savedTabs: [engTab, designTab, readingTab],
+                selectedTabBySpace: [
+                    engID: engTab.id,
+                    designID: designTab.id,
+                    readingID: readingTab.id,
+                ],
+                activeSpaceID: designID
+            )
+        )
+
+        // Populate Design Space with history, bookmarks, downloads, and site exceptions.
+        try await managed.recordHistoryVisit(
+            spaceID: designID,
+            url: "https://design.example.org/grid",
+            title: "Design Zephyr Grid",
+            visitedAt: Date()
+        )
+        _ = try await managed.upsertBookmark(
+            BookmarkRecord(
+                spaceID: designID,
+                title: "Design Zephyr Tokens",
+                url: "https://design.example.org/tokens"
+            )
+        )
+        try await managed.upsertDownload(
+            DownloadRecord(
+                spaceID: designID,
+                filename: "design-kit.zip",
+                sourceOrigin: "https://design.example.org",
+                state: .completed
+            )
+        )
+        try await managed.upsertSiteException(
+            SiteProtectionException(spaceID: designID, host: "design.example.org")
+        )
+
+        // Populate Engineering Space with surviving records.
+        try await managed.recordHistoryVisit(
+            spaceID: engID,
+            url: "https://eng.example.org/compiler",
+            title: "Engineering Compiler Notes",
+            visitedAt: Date()
+        )
+        _ = try await managed.upsertBookmark(
+            BookmarkRecord(
+                spaceID: engID,
+                title: "Engineering Swift Spec",
+                url: "https://eng.example.org/swift"
+            )
+        )
+        try await managed.upsertSiteException(
+            SiteProtectionException(spaceID: engID, host: "eng.example.org")
+        )
+
+        // Verify accurate spaceDataCounts before deletion.
+        let designCounts = try await managed.spaceDataCounts(spaceID: designID)
+        XCTAssertEqual(designCounts.bookmarkCount, 1)
+        XCTAssertEqual(designCounts.historyCount, 1)
+        XCTAssertEqual(designCounts.downloadCount, 1)
+        XCTAssertEqual(designCounts.exceptionCount, 1)
+
+        // Delete active Design Space with fallbackActiveSpaceID = Engineering.
+        try await managed.deleteSpace(spaceID: designID, fallbackActiveSpaceID: engID)
+
+        // Design Space data and FTS entries must be completely removed.
+        let designCountsAfter = try await managed.spaceDataCounts(spaceID: designID)
+        XCTAssertEqual(designCountsAfter.bookmarkCount, 0)
+        XCTAssertEqual(designCountsAfter.historyCount, 0)
+        XCTAssertEqual(designCountsAfter.downloadCount, 0)
+        XCTAssertEqual(designCountsAfter.exceptionCount, 0)
+        let deletedDesignHistory = try await managed.searchHistory(spaceID: designID, query: "Zephyr", limit: 10)
+        let deletedDesignBookmarks = try await managed.searchBookmarks(spaceID: designID, query: "Zephyr", limit: 10)
+        XCTAssertTrue(deletedDesignHistory.isEmpty)
+        XCTAssertTrue(deletedDesignBookmarks.isEmpty)
+
+        // Session state migrated to fallbackActiveSpaceID and global_pins + Engineering data remain intact.
+        let rawSnapshotAfterDelete = try await managed.loadSessionSnapshot()
+        let snapshotAfterDelete = try XCTUnwrap(rawSnapshotAfterDelete)
+        XCTAssertEqual(snapshotAfterDelete.activeSpaceID, engID)
+        XCTAssertEqual(snapshotAfterDelete.globalPins, [sharedPin])
+        XCTAssertFalse(snapshotAfterDelete.spaces.contains(where: { $0.id == designID }))
+        XCTAssertEqual(snapshotAfterDelete.spaces.count, 2)
+        XCTAssertTrue(snapshotAfterDelete.savedTabs.contains(where: { $0.id == engTab.id }))
+        XCTAssertFalse(snapshotAfterDelete.savedTabs.contains(where: { $0.spaceID == designID }))
+
+        let survivingEngHistory = try await managed.searchHistory(spaceID: engID, query: "Compiler", limit: 10)
+        let survivingEngBookmarks = try await managed.searchBookmarks(spaceID: engID, query: "Swift", limit: 10)
+        let survivingEngExceptions = try await managed.listSiteExceptions(spaceID: engID)
+        XCTAssertEqual(survivingEngHistory.count, 1)
+        XCTAssertEqual(survivingEngBookmarks.count, 1)
+        XCTAssertEqual(survivingEngExceptions.map(\.host), ["eng.example.org"])
+
+        // Delete Reading Space so only Engineering Space remains.
+        try await managed.deleteSpace(spaceID: readingID, fallbackActiveSpaceID: engID)
+
+        // Attempting to delete the last remaining Space MUST throw invalidRecord.
+        do {
+            try await managed.deleteSpace(spaceID: engID, fallbackActiveSpaceID: engID)
+            XCTFail("Deleting the last remaining Space must throw BrowserDatabaseError.invalidRecord")
+        } catch let error as BrowserDatabaseError {
+            XCTAssertEqual(error, .invalidRecord("Cannot delete the last remaining Space."))
+        }
+
+        // Verify FTS counts directly on reopened DB match surviving Engineering rows (1 history, 1 bookmark) with zero orphan FTS rows.
+        try await managed.closeStorage()
+
+        let verifyDB = track(try BrowserDatabase(databaseURL: dbURL))
+        let finalFTSCounts = try await verifyDB.ftsRowCounts()
+        XCTAssertEqual(finalFTSCounts.history, 1, "Zero stale history_fts rows may remain after Space deletion")
+        XCTAssertEqual(finalFTSCounts.bookmarks, 1, "Zero stale bookmark_fts rows may remain after Space deletion")
+        try await verifyDB.closeStorage()
+    }
 }

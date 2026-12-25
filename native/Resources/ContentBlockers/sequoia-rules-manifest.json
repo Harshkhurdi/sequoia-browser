@@ -1,0 +1,12 @@
+{
+  "identifier": "local.sequoia.browser.content-blocker.default",
+  "version": "1.0.0",
+  "license": "MIT (Independently authored Sequoia Browser ruleset)",
+  "primaryResource": "sequoia-default-rules.json",
+  "primaryRuleCount": 128,
+  "primarySha256": "9d141a283fc53a970bd824019a4fe51f1e6f39551c4076fd454da4f26931f2da",
+  "fallbackIdentifier": "local.sequoia.browser.content-blocker.fallback",
+  "fallbackResource": "sequoia-fallback-rules.json",
+  "fallbackRuleCount": 16,
+  "fallbackSha256": "1f90f31093dafdc3248e16c74a78aec2e5bae4e7ceafc0293c988f7233d98e2e"
+}

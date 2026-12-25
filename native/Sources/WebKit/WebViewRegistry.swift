@@ -33,6 +33,10 @@ public final class WebViewRegistry: WebViewRegistryManaging {
     private var privateStores: [UUID: WKWebsiteDataStore] = [:]
     private var cleanupHandlers: [UUID: @MainActor () -> Void] = [:]
 
+    /// Optional weak reference to the Phase 5 isolated-world `MediaBridgeCoordinator`
+    /// so every created `WKWebView` gets attached once and detached deterministically on close.
+    public weak var mediaBridgeCoordinator: MediaBridgeCoordinator?
+
     public init(
         runtime: RuntimeEnvironment = RuntimeEnvironment.detect(),
         allowProductionSpaceIdentifiersInTests: Bool = false
@@ -100,6 +104,8 @@ public final class WebViewRegistry: WebViewRegistryManaging {
         fresh.applicationNameForUserAgent = "SequoiaBrowser/\(runtime.identity.shortVersion)"
         fresh.preferences.javaScriptCanOpenWindowsAutomatically = false
         fresh.preferences.isElementFullscreenEnabled = true
+        fresh.preferences.isFraudulentWebsiteWarningEnabled = true
+        fresh.upgradeKnownHostsToHTTPS = true
         fresh.allowsAirPlayForMediaPlayback = true
         fresh.defaultWebpagePreferences.allowsContentJavaScript = true
         return fresh
@@ -135,6 +141,7 @@ public final class WebViewRegistry: WebViewRegistryManaging {
             identity: tab.identity,
             loadCount: 0
         )
+        mediaBridgeCoordinator?.attach(to: webView, tabID: tab.id)
         return webView
     }
 
@@ -151,8 +158,14 @@ public final class WebViewRegistry: WebViewRegistryManaging {
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
+        mediaBridgeCoordinator?.detach(from: webView, tabID: tabID)
+        webView.configuration.userContentController.removeScriptMessageHandler(
+            forName: MediaBridgeConfiguration.messageHandlerName,
+            contentWorld: MediaBridgeCoordinator.contentWorld
+        )
         webView.configuration.userContentController.removeAllScriptMessageHandlers()
         webView.configuration.userContentController.removeAllUserScripts()
+        webView.configuration.userContentController.removeAllContentRuleLists()
 
         if let window = webView.window,
            let responder = window.firstResponder as? NSView,
@@ -191,6 +204,47 @@ public final class WebViewRegistry: WebViewRegistryManaging {
             ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
             modifiedSince: .distantPast
         )
+    }
+
+    public func applyContentRuleList(_ ruleList: WKContentRuleList?, to tabID: UUID) {
+        guard let webView = entries[tabID]?.webView else {
+            return
+        }
+        let controller = webView.configuration.userContentController
+        controller.removeAllContentRuleLists()
+        if let ruleList {
+            controller.add(ruleList)
+        }
+    }
+
+    /// Closes all live WebViews belonging to `spaceID`, clears its website data if loaded,
+    /// and removes its persistent `WKWebsiteDataStore` identifier from WebKit storage.
+    /// In disposable/test profiles, refuses to remove production Space seed identifiers.
+    public func removePersistentStore(forSpace spaceID: UUID) async {
+        let matchingTabIDs = entries.compactMap { tabID, entry -> UUID? in
+            entry.identity == .space(spaceID) ? tabID : nil
+        }
+        for tabID in matchingTabIDs {
+            removeWebView(for: tabID)
+        }
+
+        if runtime.isDisposableProfile
+            && !allowProductionSpaceIdentifiersInTests
+            && BrowserSpace.productionSeedIDs.contains(spaceID)
+        {
+            persistentStores.removeValue(forKey: spaceID)
+            createdPersistentStoreIDs.remove(spaceID)
+            return
+        }
+
+        if let store = persistentStores.removeValue(forKey: spaceID) {
+            await store.removeData(
+                ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                modifiedSince: .distantPast
+            )
+        }
+        try? await WKWebsiteDataStore.remove(forIdentifier: spaceID)
+        createdPersistentStoreIDs.remove(spaceID)
     }
 
     /// Releases all live WebViews owned by tracked non-production persistent Space stores,

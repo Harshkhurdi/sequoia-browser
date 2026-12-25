@@ -14,8 +14,14 @@ public struct ClassicTopChromeView: View {
     public let onOpenCommandBar: () -> Void
     public let onOpenSettings: () -> Void
     public let onOpenDownloads: (() -> Void)?
+    public let musicController: MusicController?
+    public let onOpenMusic: (() -> Void)?
 
     @State private var hoveredTabID: UUID?
+    @State private var isSpacePopoverPresented = false
+    @State private var pendingSpaceDeletionSummary: SpaceDeletionSummary?
+    @State private var isDeletingSpace = false
+    @State private var lastSpaceDeletionResult: SpaceDeletionResult?
 
     public init(
         engine: BrowserEngine,
@@ -25,7 +31,9 @@ public struct ClassicTopChromeView: View {
         onNewTab: @escaping () -> Void,
         onOpenCommandBar: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
-        onOpenDownloads: (() -> Void)? = nil
+        onOpenDownloads: (() -> Void)? = nil,
+        musicController: MusicController? = nil,
+        onOpenMusic: (() -> Void)? = nil
     ) {
         self.engine = engine
         self.isDark = isDark
@@ -35,6 +43,8 @@ public struct ClassicTopChromeView: View {
         self.onOpenCommandBar = onOpenCommandBar
         self.onOpenSettings = onOpenSettings
         self.onOpenDownloads = onOpenDownloads
+        self.musicController = musicController
+        self.onOpenMusic = onOpenMusic
     }
 
     private var settings: BrowserSettings { engine.settings }
@@ -192,11 +202,46 @@ public struct ClassicTopChromeView: View {
                     }
 
                     if availableWidth >= 740 {
-                        SpaceSwitcherDotsView(
-                            spaces: engine.spaces,
-                            activeSpaceID: engine.activeSpaceID,
+                        HStack(spacing: 2) {
+                            SpaceSwitcherDotsView(
+                                spaces: engine.spaces,
+                                activeSpaceID: engine.activeSpaceID,
+                                isDark: isDark,
+                                canDeleteSpace: engine.canDeleteSpace,
+                                onSelectSpace: { engine.selectSpace(id: $0) },
+                                onManageSpaces: { isSpacePopoverPresented = true },
+                                onRequestDeleteSpace: { space in
+                                    requestSpaceDeletion(space)
+                                }
+                            )
+
+                            Button {
+                                isSpacePopoverPresented.toggle()
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8, weight: .semibold))
+                                    .foregroundStyle(theme.textMuted)
+                                    .frame(width: 16, height: 20)
+                                    .contentShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .help("Manage Spaces (\(engine.activeSpace.name))")
+                            .accessibilityLabel("Manage Spaces, active Space \(engine.activeSpace.name)")
+                            .accessibilityIdentifier("sequoia.classic.spaceTrigger")
+                            .popover(isPresented: $isSpacePopoverPresented, arrowEdge: .bottom) {
+                                SpaceManagementPopoverView(
+                                    engine: engine,
+                                    isDark: isDark,
+                                    onDismiss: { isSpacePopoverPresented = false }
+                                )
+                            }
+                        }
+                    } else {
+                        SpaceManagementTriggerButton(
+                            engine: engine,
                             isDark: isDark,
-                            onSelectSpace: { engine.selectSpace(id: $0) }
+                            showSpaceDotOnly: true,
+                            arrowEdge: .bottom
                         )
                     }
 
@@ -211,6 +256,22 @@ public struct ClassicTopChromeView: View {
                         accessibilityID: "sequoia.classic.newPrivateTab"
                     ) {
                         engine.openNewPrivateTab()
+                    }
+
+                    if let musicController, let onOpenMusic {
+                        ChromeIconButton(
+                            systemName: "music.note",
+                            size: 24,
+                            iconSize: 12,
+                            isDark: isDark,
+                            tintOverride: musicController.isPlaying ? accentColor : nil,
+                            helpText: "Music Player (⇧⌘M)",
+                            accessibilityLabelText: musicController.isPlaying
+                                ? "Music Player, playing \(musicController.displayTitle)"
+                                : "Open Music Player",
+                            accessibilityID: "sequoia.classic.music",
+                            action: onOpenMusic
+                        )
                     }
 
                     ChromeIconButton(
@@ -242,9 +303,22 @@ public struct ClassicTopChromeView: View {
                 .fill(theme.hairlineBorder.color)
                 .frame(height: 1)
         }
+        .spaceDeletionConfirmationAlert(
+            engine: engine,
+            pendingSummary: $pendingSpaceDeletionSummary,
+            isDeleting: $isDeletingSpace,
+            lastResult: $lastSpaceDeletionResult
+        )
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Classic top browser bar")
         .accessibilityIdentifier("sequoia.chrome.classicTop")
+    }
+
+    private func requestSpaceDeletion(_ space: BrowserSpace) {
+        guard engine.canDeleteSpace, !isDeletingSpace else { return }
+        Task { @MainActor in
+            pendingSpaceDeletionSummary = await engine.deletionSummary(forSpace: space.id)
+        }
     }
 
     private func classicTabItem(_ tab: BrowserTab) -> some View {

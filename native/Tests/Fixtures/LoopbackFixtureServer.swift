@@ -36,6 +36,8 @@ public struct RecordedFixtureRequest: Sendable, Equatable {
     public let headers: [String: String]
     /// Raw UTF-8 decoded body string, if any.
     public let bodyString: String
+    /// Raw binary body bytes, if any.
+    public let bodyData: Data
 
     public init(
         method: String,
@@ -43,7 +45,8 @@ public struct RecordedFixtureRequest: Sendable, Equatable {
         rawPath: String,
         rawQuery: String,
         headers: [String: String],
-        bodyString: String
+        bodyString: String,
+        bodyData: Data = Data()
     ) {
         self.method = method
         self.rawTarget = rawTarget
@@ -51,6 +54,7 @@ public struct RecordedFixtureRequest: Sendable, Equatable {
         self.rawQuery = rawQuery
         self.headers = headers
         self.bodyString = bodyString
+        self.bodyData = bodyData
     }
 }
 
@@ -111,6 +115,7 @@ public struct FixtureHTTPResponse: Sendable {
         switch code {
         case 200: return "OK"
         case 204: return "No Content"
+        case 206: return "Partial Content"
         case 302: return "Found"
         case 400: return "Bad Request"
         case 404: return "Not Found"
@@ -143,6 +148,7 @@ public final class LoopbackFixtureServer: Sendable {
         var postSubmissions: Int = 0
         var loadSequence: UInt64 = 0
         var recordedRequests: [RecordedFixtureRequest] = []
+        var registeredMedia: [String: Data] = [:]
     }
 
     private final class LockedNetworkHandles: @unchecked Sendable {
@@ -299,6 +305,11 @@ public final class LoopbackFixtureServer: Sendable {
     /// Snapshot of all requests recorded since start or last reset.
     public func recordedRequests() -> [RecordedFixtureRequest] {
         state.withLock { $0.recordedRequests }
+    }
+
+    /// Registers binary media bytes (e.g., synthesized MP4 fixtures) served under `/media/<name>`.
+    public func registerMedia(named name: String, data: Data) {
+        state.withLock { $0.registeredMedia[name] = data }
     }
 
     /// Resets per-path request counts, total request count, POST submission count, and recorded history.
@@ -540,7 +551,7 @@ public final class LoopbackFixtureServer: Sendable {
             return .incomplete
         }
 
-        let bodySlice = buffer[bodyStart..<(bodyStart + contentLength)]
+        let bodySlice = Data(buffer[bodyStart..<(bodyStart + contentLength)])
         let bodyString = String(data: bodySlice, encoding: .utf8) ?? ""
 
         let (rawPath, rawQuery) = splitRawTarget(rawTarget)
@@ -550,7 +561,8 @@ public final class LoopbackFixtureServer: Sendable {
             rawPath: rawPath,
             rawQuery: rawQuery,
             headers: headers,
-            bodyString: bodyString
+            bodyString: bodyString,
+            bodyData: bodySlice
         )
         return .complete(request)
     }
@@ -561,6 +573,33 @@ public final class LoopbackFixtureServer: Sendable {
         id connectionID: UUID
     ) {
         // Control endpoints do not pollute page request counters.
+        if request.method == "POST", request.rawPath.hasPrefix("/__register-media/") {
+            let mediaName = String(request.rawPath.dropFirst("/__register-media/".count))
+            guard mediaName == "sample-16x9.mp4" || mediaName == "sample-9x16.mp4" else {
+                let response = FixtureHTTPResponse(
+                    statusCode: 400,
+                    headers: [
+                        ("Content-Type", "application/json; charset=utf-8"),
+                        ("Cache-Control", "no-store"),
+                    ],
+                    body: Data("{\"ok\":false,\"error\":\"unsupported media key\"}".utf8)
+                )
+                sendResponse(response, on: connection, id: connectionID)
+                return
+            }
+            registerMedia(named: mediaName, data: request.bodyData)
+            let response = FixtureHTTPResponse(
+                statusCode: 200,
+                headers: [
+                    ("Content-Type", "application/json; charset=utf-8"),
+                    ("Cache-Control", "no-store"),
+                ],
+                body: Data("{\"ok\":true,\"bytes\":\(request.bodyData.count)}".utf8)
+            )
+            sendResponse(response, on: connection, id: connectionID)
+            return
+        }
+
         if request.rawPath == "/__stats" {
             struct StatsPayload: Encodable, Sendable {
                 let requests: [String: Int]
@@ -736,6 +775,163 @@ public final class LoopbackFixtureServer: Sendable {
         case "/favicon.ico":
             return FixtureHTTPResponse(statusCode: 204, headers: [("Cache-Control", "no-store")])
 
+        case "/blocked-tracker/pixel.png", "/allowed/image.png":
+            return FixtureHTTPResponse(
+                statusCode: 200,
+                headers: [
+                    ("Content-Type", "image/png"),
+                    ("Cache-Control", "no-store"),
+                ],
+                body: Self.oneByOnePNGData
+            )
+
+        case "/ads/blocked-banner.js":
+            return FixtureHTTPResponse(
+                statusCode: 200,
+                headers: [
+                    ("Content-Type", "application/javascript; charset=utf-8"),
+                    ("Cache-Control", "no-store"),
+                ],
+                body: Data("window.__sequoiaBlockedBannerLoaded = true;\n".utf8)
+            )
+
+        case "/tracker/unsolicited-auth-prompt.js":
+            return FixtureHTTPResponse(
+                statusCode: 200,
+                headers: [
+                    ("Content-Type", "application/javascript; charset=utf-8"),
+                    ("Cache-Control", "no-store"),
+                ],
+                body: Data("window.__unsolicitedPromptLoaded = true;\n".utf8)
+            )
+
+        case "/phase4/blocking-page":
+            return renderPhase4BlockingPage(pathCount: pathCount, loadID: loadID)
+
+        case "/phase4/redirect-to-other":
+            let queryParams = Self.parseQueryParams(request.rawQuery)
+            let destination = Self.validateSafeRedirect(queryParams["target"]) ?? "/phase4/blocking-page"
+            let escapedDest = Self.escapeHTML(destination)
+            let html = """
+            <!doctype html>
+            <html lang="en">
+            <head><meta charset="utf-8"><title>Redirecting</title></head>
+            <body><p>Redirecting to <a href="\(escapedDest)">\(escapedDest)</a></p></body>
+            </html>
+            """
+            return FixtureHTTPResponse(
+                statusCode: 302,
+                reasonPhrase: "Found",
+                headers: [
+                    ("Location", destination),
+                    ("Content-Type", "text/html; charset=utf-8"),
+                    ("Cache-Control", "no-store"),
+                ],
+                body: Data(html.utf8)
+            )
+
+        case "/auth/prompt-vs-button":
+            let queryParams = Self.parseQueryParams(request.rawQuery)
+            let idpOrigin = Self.validateLoopbackOrigin(queryParams["idpOrigin"])
+            return renderAuthPromptVsButtonPage(idpOrigin: idpOrigin, loadID: loadID)
+
+        case "/auth/unsolicited-prompt-frame":
+            return renderUnsolicitedPromptFramePage(loadID: loadID)
+
+        case "/auth/intentional-login":
+            return FixtureHTTPResponse(
+                statusCode: 200,
+                headers: [
+                    ("Content-Type", "application/json; charset=utf-8"),
+                    ("Cache-Control", "no-store"),
+                ],
+                body: Data("{\"ok\":true}".utf8)
+            )
+
+        case "/media/sample.wav":
+            return renderWAVWithRange(data: Self.sampleSineWAVData, request: request)
+
+        case "/phase5/audio-page":
+            let queryParams = Self.parseQueryParams(request.rawQuery)
+            let customTitle = queryParams["title"].flatMap { $0.isEmpty ? nil : $0 } ?? "Sequoia Fixture Track"
+            return renderPhase5AudioPage(
+                title: customTitle,
+                pathCount: pathCount,
+                loadID: loadID,
+                showControls: true
+            )
+
+        case "/phase5/private-audio-page":
+            return renderPhase5AudioPage(
+                title: "CANARY_PRIVATE_MEDIA_773",
+                pathCount: pathCount,
+                loadID: loadID,
+                showControls: false
+            )
+
+        case "/media/sample-16x9.mp4", "/media/sample-9x16.mp4":
+            let mediaName = String(path.dropFirst("/media/".count))
+            guard let mediaData = state.withLock({ $0.registeredMedia[mediaName] }) else {
+                return FixtureHTTPResponse.text("Video fixture not registered", statusCode: 404)
+            }
+            return renderMediaWithRange(data: mediaData, contentType: "video/mp4", request: request)
+
+        case "/phase51/youtube-watch":
+            let queryParams = Self.parseQueryParams(request.rawQuery)
+            let isPortrait = queryParams["portrait"] == "1"
+            let autoplayPreview = queryParams["autoplayPreview"] == "1"
+            let videoSrc = Self.validateSafeRedirect(queryParams["video"])
+                ?? (isPortrait ? "/media/sample-9x16.mp4" : "/media/sample-16x9.mp4")
+            let customTitle = queryParams["title"].flatMap { $0.isEmpty ? nil : $0 } ?? "Sequoia YouTube Fixture Video"
+            return renderPhase51YouTubeWatchPage(
+                title: customTitle,
+                videoSrc: videoSrc,
+                isPortrait: isPortrait,
+                autoplayPreview: autoplayPreview,
+                pathCount: pathCount,
+                loadID: loadID,
+                isLive: false
+            )
+
+        case "/phase51/live-video":
+            let queryParams = Self.parseQueryParams(request.rawQuery)
+            let videoSrc = Self.validateSafeRedirect(queryParams["video"]) ?? "/media/sample-16x9.mp4"
+            let customTitle = queryParams["title"].flatMap { $0.isEmpty ? nil : $0 } ?? "Sequoia Live Stream Fixture"
+            return renderPhase51YouTubeWatchPage(
+                title: customTitle,
+                videoSrc: videoSrc,
+                isPortrait: false,
+                autoplayPreview: false,
+                pathCount: pathCount,
+                loadID: loadID,
+                isLive: true
+            )
+
+        case "/phase51/html5-video":
+            let queryParams = Self.parseQueryParams(request.rawQuery)
+            let isPortrait = queryParams["portrait"] == "1"
+            let videoSrc = Self.validateSafeRedirect(queryParams["video"])
+                ?? (isPortrait ? "/media/sample-9x16.mp4" : "/media/sample-16x9.mp4")
+            let customTitle = queryParams["title"].flatMap { $0.isEmpty ? nil : $0 } ?? "Sequoia Generic HTML5 Video"
+            return renderPhase51HTML5VideoPage(
+                title: customTitle,
+                videoSrc: videoSrc,
+                isPortrait: isPortrait,
+                pathCount: pathCount,
+                loadID: loadID
+            )
+
+        case "/phase51/decorative-preview":
+            let queryParams = Self.parseQueryParams(request.rawQuery)
+            let mode = queryParams["mode"].flatMap { $0.isEmpty ? nil : $0 } ?? "tiny"
+            let videoSrc = Self.validateSafeRedirect(queryParams["video"]) ?? "/media/sample-16x9.mp4"
+            return renderPhase51DecorativePreviewPage(
+                mode: mode,
+                videoSrc: videoSrc,
+                pathCount: pathCount,
+                loadID: loadID
+            )
+
         default:
             if path == "/a%20b" || path.hasPrefix("/a%20b/")
                 || path == "/echo-path" || path.hasPrefix("/echo-path/")
@@ -792,6 +988,9 @@ public final class LoopbackFixtureServer: Sendable {
               <li><a href="/download/sample.txt">Download Sample</a></li>
               <li><a href="/download/unsafe-name">Download Unsafe Name</a></li>
               <li><a href="/find-page">Find Page</a></li>
+              <li><a href="/phase4/blocking-page">Phase 4 Blocking Page</a></li>
+              <li><a href="/auth/prompt-vs-button">Prompt vs Button</a></li>
+              <li><a href="/phase5/audio-page">Phase 5 Audio Page</a></li>
             </ul>
           </nav>
         </body>
@@ -1204,6 +1403,400 @@ public final class LoopbackFixtureServer: Sendable {
         )
     }
 
+    private func renderPhase4BlockingPage(pathCount: Int, loadID: String) -> FixtureHTTPResponse {
+        let escapedLabel = Self.escapeHTML(label)
+        let escapedLoadID = Self.escapeHTML(loadID)
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>Phase 4 Blocking Fixture</title>
+        </head>
+        <body data-server-label="\(escapedLabel)">
+          <h1>Phase 4 Blocking Fixture</h1>
+          <p>Server: <span id="server-label">\(escapedLabel)</span></p>
+          <p>Request count: <span id="request-count">\(pathCount)</span></p>
+          <p>Load ID: <span id="load-id">\(escapedLoadID)</span></p>
+          <img id="allowed-img" src="/allowed/image.png" alt="Allowed pixel" />
+          <img id="blocked-img" src="/blocked-tracker/pixel.png" alt="Blocked tracker pixel" />
+          <div id="cosmetic-ad" class="sequoia-test-ad-box" style="width:120px;height:40px;">Ad Box</div>
+          <script src="/ads/blocked-banner.js"></script>
+          <script>
+            window.addEventListener('load', function () {
+              window.__blockingPageReady = true;
+            });
+          </script>
+        </body>
+        </html>
+        """
+        return FixtureHTTPResponse.html(html)
+    }
+
+    private func renderAuthPromptVsButtonPage(idpOrigin: String, loadID: String) -> FixtureHTTPResponse {
+        let escapedLabel = Self.escapeHTML(label)
+        let escapedLoadID = Self.escapeHTML(loadID)
+        let loginHref = Self.escapeHTML("\(idpOrigin)/auth/idp/login")
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>Prompt vs Button Fixture</title>
+          <style>
+            #unsolicited-signin-overlay {
+              position: fixed;
+              top: 16px;
+              right: 16px;
+              width: 280px;
+              border: 1px solid #cbd5e1;
+              background: #ffffff;
+              padding: 12px;
+              box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+            }
+          </style>
+        </head>
+        <body data-server-label="\(escapedLabel)">
+          <h1>Third-Party App</h1>
+          <p>Load ID: <span id="load-id">\(escapedLoadID)</span></p>
+          <div id="unsolicited-signin-overlay" data-unsolicited-signin-prompt="true" role="dialog" aria-label="One-tap sign-in">
+            <p>Unsolicited One-Tap Sign-In Prompt</p>
+            <iframe id="unsolicited-signin-frame" data-unsolicited-signin-prompt="true" src="/auth/unsolicited-prompt-frame" width="240" height="64"></iframe>
+          </div>
+          <p>
+            <a id="intentional-signin-btn" data-intentional-signin="true" href="\(loginHref)">Sign in with Synthetic Provider</a>
+          </p>
+          <p>
+            <button id="signin-btn" type="button" data-intentional-signin="true" onclick="window.__intentionalLoginTriggered = true; fetch('/auth/intentional-login').then(function () { window.__intentionalLoginDone = true; });">Sign in with Google</button>
+          </p>
+          <script src="/tracker/unsolicited-auth-prompt.js"></script>
+        </body>
+        </html>
+        """
+        return FixtureHTTPResponse.html(html)
+    }
+
+    private func renderUnsolicitedPromptFramePage(loadID: String) -> FixtureHTTPResponse {
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>Unsolicited Prompt Frame</title>
+        </head>
+        <body data-server-label="\(Self.escapeHTML(label))" data-unsolicited-signin-prompt="true">
+          <p id="prompt-frame-text">Synthetic unsolicited one-tap prompt (\(Self.escapeHTML(loadID)))</p>
+        </body>
+        </html>
+        """
+        return FixtureHTTPResponse.html(html)
+    }
+
+    private func renderPhase5AudioPage(
+        title: String,
+        pathCount: Int,
+        loadID: String,
+        showControls: Bool
+    ) -> FixtureHTTPResponse {
+        let escapedLabel = Self.escapeHTML(label)
+        let escapedTitle = Self.escapeHTML(title)
+        let escapedLoadID = Self.escapeHTML(loadID)
+        let controlsAttr = showControls ? " controls" : ""
+        let loadToken = "p5-audio-\(loadID)"
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>\(escapedTitle)</title>
+        </head>
+        <body data-server-label="\(escapedLabel)">
+          <h1>\(escapedTitle)</h1>
+          <p>Server: <span id="server-label">\(escapedLabel)</span></p>
+          <p>Request count: <span id="request-count">\(pathCount)</span></p>
+          <p>Load ID: <span id="load-id">\(escapedLoadID)</span></p>
+          <audio id="player" src="/media/sample.wav" loop preload="auto"\(controlsAttr)></audio>
+          <script>
+            window.__loadToken = "\(Self.escapeJSString(loadToken))";
+            window.isMediaBridgeIsolatedFromPageWorld = function () {
+              return typeof window.__sequoiaMediaBridgeControl === 'undefined';
+            };
+            window.startTestAudio = function (options) {
+              const p = document.getElementById('player');
+              if (!p) return Promise.resolve(false);
+              const unmuted = Boolean(options && options.unmuted === true);
+              p.volume = unmuted ? 0.01 : 0.25;
+              p.muted = !unmuted;
+              return p.play().then(function () { return true; }).catch(function () { return false; });
+            };
+            window.pauseTestAudio = function () {
+              const p = document.getElementById('player');
+              if (p) p.pause();
+              return true;
+            };
+          </script>
+        </body>
+        </html>
+        """
+        return FixtureHTTPResponse.html(html)
+    }
+
+    private func renderWAVWithRange(data: Data, request: RecordedFixtureRequest) -> FixtureHTTPResponse {
+        renderMediaWithRange(data: data, contentType: "audio/wav", request: request)
+    }
+
+    private func renderMediaWithRange(
+        data: Data,
+        contentType: String,
+        request: RecordedFixtureRequest
+    ) -> FixtureHTTPResponse {
+        let total = data.count
+        if total > 0, let rangeHeader = request.headers["range"], rangeHeader.hasPrefix("bytes=") {
+            let spec = rangeHeader.dropFirst("bytes=".count).split(separator: ",", maxSplits: 1).first ?? ""
+            let parts = spec.trimmingCharacters(in: .whitespaces).split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+            let rawStart = parts.first.flatMap { Int($0) } ?? 0
+            let rawEnd = (parts.count > 1 && !parts[1].isEmpty) ? (Int(parts[1]) ?? (total - 1)) : (total - 1)
+            let start = max(0, min(rawStart, total - 1))
+            let end = max(start, min(rawEnd, total - 1))
+            let slice = Data(data[start...end])
+            return FixtureHTTPResponse(
+                statusCode: 206,
+                headers: [
+                    ("Content-Type", contentType),
+                    ("Accept-Ranges", "bytes"),
+                    ("Content-Range", "bytes \(start)-\(end)/\(total)"),
+                    ("Cache-Control", "no-store"),
+                ],
+                body: slice
+            )
+        }
+
+        return FixtureHTTPResponse(
+            statusCode: 200,
+            headers: [
+                ("Content-Type", contentType),
+                ("Accept-Ranges", "bytes"),
+                ("Cache-Control", "no-store"),
+            ],
+            body: data
+        )
+    }
+
+    private func renderPhase51YouTubeWatchPage(
+        title: String,
+        videoSrc: String,
+        isPortrait: Bool,
+        autoplayPreview: Bool,
+        pathCount: Int,
+        loadID: String,
+        isLive: Bool
+    ) -> FixtureHTTPResponse {
+        let escapedLabel = Self.escapeHTML(label)
+        let escapedTitle = Self.escapeHTML(title)
+        let escapedSrc = Self.escapeHTML(videoSrc)
+        let escapedLoadID = Self.escapeHTML(loadID)
+        let width = isPortrait ? 360 : 640
+        let height = isPortrait ? 640 : 360
+        let loadToken = "p51-yt-\(loadID)"
+        let liveClass = isLive ? "html5-video-player ytp-live" : "html5-video-player"
+        let liveBadge = isLive ? "<span class=\"ytp-live-badge\">LIVE</span>" : ""
+        let previewMarkup = autoplayPreview
+            ? """
+              <aside id="sidebar-previews">
+                <div class="ytd-moving-thumbnail-renderer">
+                  <video id="preview-video" src="\(escapedSrc)" muted autoplay loop playsinline width="120" height="68" style="width:120px;height:68px;"></video>
+                </div>
+              </aside>
+            """
+            : ""
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>\(escapedTitle)</title>
+        </head>
+        <body data-server-label="\(escapedLabel)">
+          <h1 id="video-title-heading">\(escapedTitle)</h1>
+          <p>Server: <span id="server-label">\(escapedLabel)</span></p>
+          <p>Request count: <span id="request-count">\(pathCount)</span></p>
+          <p>Load ID: <span id="load-id">\(escapedLoadID)</span></p>
+          <div id="movie_player" class="\(liveClass)">
+            \(liveBadge)
+            <video id="primary-video" class="html5-main-video" src="\(escapedSrc)" loop controls playsinline preload="auto" width="\(width)" height="\(height)" style="width:\(width)px;height:\(height)px;"></video>
+          </div>
+          \(previewMarkup)
+          <script>
+            window.__loadToken = "\(Self.escapeJSString(loadToken))";
+            window.startPrimaryVideo = function (options) {
+              const v = document.getElementById('primary-video');
+              if (!v) return Promise.resolve(false);
+              const muted = Boolean(options && options.muted === true);
+              v.currentTime = 0;
+              v.volume = muted ? 0.25 : 0.01;
+              v.muted = muted;
+              return v.play().then(function () { return true; }).catch(function () { return false; });
+            };
+            window.pausePrimaryVideo = function () {
+              const v = document.getElementById('primary-video');
+              if (v) v.pause();
+              return true;
+            };
+            window.triggerYouTubeSPANavigation = function (newTitle, newVideoSrc) {
+              document.title = newTitle;
+              const heading = document.getElementById('video-title-heading');
+              if (heading) heading.textContent = newTitle;
+              const v = document.getElementById('primary-video');
+              if (v && newVideoSrc && v.getAttribute('src') !== newVideoSrc) {
+                v.setAttribute('src', newVideoSrc);
+                v.load();
+              }
+              if (v && v.paused) {
+                v.play().catch(function () {});
+              }
+              document.dispatchEvent(new CustomEvent('yt-navigate-finish'));
+              return true;
+            };
+            window.getVideoState = function () {
+              const v = document.getElementById('primary-video');
+              return {
+                paused: v ? v.paused : true,
+                muted: v ? v.muted : true,
+                volume: v ? v.volume : 0,
+                currentTime: v ? v.currentTime : 0,
+                duration: v && Number.isFinite(v.duration) ? v.duration : 0,
+                videoWidth: v ? v.videoWidth : 0,
+                videoHeight: v ? v.videoHeight : 0,
+                floatingAttr: Boolean(document.querySelector('[data-sequoia-floating-target="1"]')),
+                hasFloatingStyle: Boolean(document.getElementById('sequoia-floating-video-style'))
+              };
+            };
+          </script>
+        </body>
+        </html>
+        """
+        return FixtureHTTPResponse.html(html)
+    }
+
+    private func renderPhase51HTML5VideoPage(
+        title: String,
+        videoSrc: String,
+        isPortrait: Bool,
+        pathCount: Int,
+        loadID: String
+    ) -> FixtureHTTPResponse {
+        let escapedLabel = Self.escapeHTML(label)
+        let escapedTitle = Self.escapeHTML(title)
+        let escapedSrc = Self.escapeHTML(videoSrc)
+        let escapedLoadID = Self.escapeHTML(loadID)
+        let width = isPortrait ? 360 : 640
+        let height = isPortrait ? 640 : 360
+        let loadToken = "p51-html5-\(loadID)"
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>\(escapedTitle)</title>
+        </head>
+        <body data-server-label="\(escapedLabel)">
+          <h1>\(escapedTitle)</h1>
+          <p>Request count: <span id="request-count">\(pathCount)</span></p>
+          <p>Load ID: <span id="load-id">\(escapedLoadID)</span></p>
+          <video id="v" src="\(escapedSrc)" loop controls playsinline preload="auto" width="\(width)" height="\(height)" style="width:\(width)px;height:\(height)px;"></video>
+          <script>
+            window.__loadToken = "\(Self.escapeJSString(loadToken))";
+            window.startPrimaryVideo = function (options) {
+              const v = document.getElementById('v');
+              if (!v) return Promise.resolve(false);
+              const muted = Boolean(options && options.muted === true);
+              v.currentTime = 0;
+              v.volume = muted ? 0.25 : 0.01;
+              v.muted = muted;
+              return v.play().then(function () { return true; }).catch(function () { return false; });
+            };
+            window.pausePrimaryVideo = function () {
+              const v = document.getElementById('v');
+              if (v) v.pause();
+              return true;
+            };
+            window.getVideoState = function () {
+              const v = document.getElementById('v');
+              return {
+                paused: v ? v.paused : true,
+                muted: v ? v.muted : true,
+                volume: v ? v.volume : 0,
+                currentTime: v ? v.currentTime : 0,
+                duration: v && Number.isFinite(v.duration) ? v.duration : 0,
+                videoWidth: v ? v.videoWidth : 0,
+                videoHeight: v ? v.videoHeight : 0,
+                floatingAttr: Boolean(document.querySelector('[data-sequoia-floating-target="1"]')),
+                hasFloatingStyle: Boolean(document.getElementById('sequoia-floating-video-style'))
+              };
+            };
+          </script>
+        </body>
+        </html>
+        """
+        return FixtureHTTPResponse.html(html)
+    }
+
+    private func renderPhase51DecorativePreviewPage(
+        mode: String,
+        videoSrc: String,
+        pathCount: Int,
+        loadID: String
+    ) -> FixtureHTTPResponse {
+        let escapedLabel = Self.escapeHTML(label)
+        let escapedSrc = Self.escapeHTML(videoSrc)
+        let escapedLoadID = Self.escapeHTML(loadID)
+        let videosMarkup: String
+        if mode == "muted-autoplay" {
+            videosMarkup = """
+              <video id="decorative-video" src="\(escapedSrc)" muted autoplay loop playsinline width="320" height="180" style="width:320px;height:180px;"></video>
+            """
+        } else {
+            videosMarkup = """
+              <video id="decorative-video" src="\(escapedSrc)" muted autoplay loop playsinline width="80" height="45" style="width:80px;height:45px;" aria-hidden="true"></video>
+              <video id="muted-preview" src="\(escapedSrc)" muted autoplay loop playsinline width="320" height="180" style="width:320px;height:180px;"></video>
+            """
+        }
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>Decorative Video Preview</title>
+        </head>
+        <body data-server-label="\(escapedLabel)">
+          <h1>Decorative Video Preview</h1>
+          <p>Request count: <span id="request-count">\(pathCount)</span></p>
+          <p>Load ID: <span id="load-id">\(escapedLoadID)</span></p>
+          \(videosMarkup)
+          <script>
+            window.startDecorativeVideos = function () {
+              const videos = Array.from(document.querySelectorAll('video'));
+              return Promise.all(videos.map(function (v) {
+                v.muted = true;
+                return v.play().then(function () { return true; }).catch(function () { return false; });
+              })).then(function (results) { return results.some(Boolean); });
+            };
+            window.getVideoState = function () {
+              const v = document.getElementById('decorative-video');
+              return {
+                paused: v ? v.paused : true,
+                muted: v ? v.muted : true,
+                floatingAttr: Boolean(document.querySelector('[data-sequoia-floating-target="1"]')),
+                hasFloatingStyle: Boolean(document.getElementById('sequoia-floating-video-style'))
+              };
+            };
+          </script>
+        </body>
+        </html>
+        """
+        return FixtureHTTPResponse.html(html)
+    }
+
     // MARK: - HTTP Response Sending
 
     private func sendResponse(
@@ -1352,6 +1945,103 @@ public final class LoopbackFixtureServer: Sendable {
             }
         }
         return output
+    }
+
+    private static let sampleSineWAVData: Data = {
+        let sampleRate: UInt32 = 8_000
+        let durationSeconds = 2
+        let numSamples = Int(sampleRate) * durationSeconds
+        let numChannels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let blockAlign: UInt16 = numChannels * (bitsPerSample / 8)
+        let byteRate: UInt32 = sampleRate * UInt32(blockAlign)
+        let dataSize = UInt32(numSamples) * UInt32(blockAlign)
+        let riffSize: UInt32 = 36 + dataSize
+
+        var data = Data()
+        data.reserveCapacity(44 + Int(dataSize))
+        func appendLE<T: FixedWidthInteger>(_ value: T) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+
+        data.append(contentsOf: "RIFF".utf8)
+        appendLE(riffSize)
+        data.append(contentsOf: "WAVE".utf8)
+        data.append(contentsOf: "fmt ".utf8)
+        appendLE(UInt32(16))
+        appendLE(UInt16(1)) // PCM
+        appendLE(numChannels)
+        appendLE(sampleRate)
+        appendLE(byteRate)
+        appendLE(blockAlign)
+        appendLE(bitsPerSample)
+        data.append(contentsOf: "data".utf8)
+        appendLE(dataSize)
+
+        let twoPiF = 2.0 * Double.pi * 440.0 / Double(sampleRate)
+        for idx in 0..<numSamples {
+            let sample = Int16((6000.0 * sin(twoPiF * Double(idx))).rounded())
+            appendLE(sample)
+        }
+        return data
+    }()
+
+    private static let oneByOnePNGData = Data([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x0B, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9C, 0x63, 0x60, 0x00, 0x02, 0x00,
+        0x00, 0x05, 0x00, 0x01, 0x7A, 0x5E, 0xAB, 0x3F,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+        0xAE, 0x42, 0x60, 0x82,
+    ])
+
+    private static func parseQueryParams(_ rawQuery: String) -> [String: String] {
+        guard !rawQuery.isEmpty else { return [:] }
+        var result: [String: String] = [:]
+        for pair in rawQuery.split(separator: "&") {
+            let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let rawKey = parts.first else { continue }
+            let key = String(rawKey).replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? String(rawKey)
+            let rawVal = parts.count > 1 ? String(parts[1]) : ""
+            let val = rawVal.replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? rawVal
+            result[key] = val
+        }
+        return result
+    }
+
+    private static func validateLoopbackOrigin(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed),
+              components.scheme?.lowercased() == "http",
+              let host = components.host?.lowercased(),
+              host == "127.0.0.1" || host == "localhost",
+              let port = components.port
+        else {
+            return ""
+        }
+        return "http://\(host):\(port)"
+    }
+
+    private static func validateSafeRedirect(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if candidate.hasPrefix("/") && !candidate.hasPrefix("//") {
+            return candidate
+        }
+        guard let components = URLComponents(string: candidate),
+              components.scheme?.lowercased() == "http",
+              let host = components.host?.lowercased(),
+              host == "127.0.0.1" || host == "localhost",
+              components.port != nil
+        else {
+            return nil
+        }
+        return candidate
     }
 
     private static func sanitizeCookieValue(_ input: String) -> String {

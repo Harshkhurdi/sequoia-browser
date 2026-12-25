@@ -22,6 +22,8 @@ private actor RecordingPhase3Storage: BrowserStorageManaging {
     var failSaveSessionError: Error?
     var failListBookmarksError: Error?
     var failBookmarkWriteError: Error?
+    var failFavoritesWriteError: Error?
+    var failDownloadWriteError: Error?
     var delayLoadSessionNanoseconds: UInt64 = 0
     var delaySaveSessionNanoseconds: UInt64 = 0
     var delayClearSpaceNanoseconds: UInt64 = 0
@@ -61,6 +63,14 @@ private actor RecordingPhase3Storage: BrowserStorageManaging {
 
     func setFailBookmarkWriteError(_ error: Error?) {
         failBookmarkWriteError = error
+    }
+
+    func setFailFavoritesWriteError(_ error: Error?) {
+        failFavoritesWriteError = error
+    }
+
+    func setFailDownloadWriteError(_ error: Error?) {
+        failDownloadWriteError = error
     }
 
     func setDelays(
@@ -204,6 +214,9 @@ private actor RecordingPhase3Storage: BrowserStorageManaging {
     }
 
     func saveStartFavorites(spaceID: UUID, slots: [FavoriteSlot]) async throws {
+        if let err = failFavoritesWriteError {
+            throw err
+        }
         startFavoritesBySpace[spaceID] = slots
     }
 
@@ -216,6 +229,9 @@ private actor RecordingPhase3Storage: BrowserStorageManaging {
     }
 
     func upsertDownload(_ download: DownloadRecord) async throws {
+        if let err = failDownloadWriteError {
+            throw err
+        }
         downloads.removeAll(where: { $0.id == download.id })
         downloads.append(download)
     }
@@ -1499,5 +1515,484 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
         _ = degradedEngine.openNewTab(url: URL(string: "http://127.0.0.1:1/unsaved")!)
         let degradedReport = await degradedEngine.prepareForTermination(timeoutSeconds: 2.0)
         XCTAssertEqual(degradedReport.outcome, .degradedStorage(reason: "Read-only directory"))
+    }
+
+    func testA78HistoryClearingClearsTargetSpaceClosedTabsAndAllBrowsingDataClearsAllSpaces() async {
+        let storage = RecordingPhase3Storage()
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engSpace = spaces[0].id
+        let designSpace = spaces[1].id
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: registry,
+                storage: storage
+            )
+        )
+
+        let engTab = engine.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "http://127.0.0.1:1/eng-history-a78")!,
+            title: "Eng Closed"
+        )
+        engine.closeTab(id: engTab.id)
+
+        let designTab = engine.openNewTab(
+            in: .space(designSpace),
+            url: URL(string: "http://127.0.0.1:1/design-history-a78")!,
+            title: "Design Closed"
+        )
+        engine.closeTab(id: designTab.id)
+
+        XCTAssertEqual(engine.tabStore.closedTabs(inSpace: engSpace).count, 1)
+        XCTAssertEqual(engine.tabStore.closedTabs(inSpace: designSpace).count, 1)
+
+        // Clearing history only in Engineering clears ONLY Engineering's closed-tab stack.
+        let singleSpaceResult = await engine.clearCurrentSpaceData(
+            spaceID: engSpace,
+            scope: DataClearingScope(
+                clearHistory: true,
+                clearSiteData: false,
+                clearDownloads: false,
+                clearBookmarksAndFavorites: false,
+                clearSavedTabsAndPins: false
+            )
+        )
+        XCTAssertEqual(singleSpaceResult.outcome, .completeSuccess)
+        XCTAssertTrue(engine.tabStore.closedTabs(inSpace: engSpace).isEmpty)
+        XCTAssertEqual(engine.tabStore.closedTabs(inSpace: designSpace).map(\.title), ["Design Closed"])
+
+        // Clearing history across all Spaces clears every Space's closed-tab undo stack.
+        let allResult = await engine.clearAllBrowsingData(
+            scope: DataClearingScope(
+                clearHistory: true,
+                clearSiteData: false,
+                clearDownloads: false,
+                clearBookmarksAndFavorites: false,
+                clearSavedTabsAndPins: false
+            )
+        )
+        XCTAssertEqual(allResult.outcome, .completeSuccess)
+        XCTAssertTrue(engine.tabStore.closedTabs(inSpace: engSpace).isEmpty)
+        XCTAssertTrue(engine.tabStore.closedTabs(inSpace: designSpace).isEmpty)
+        XCTAssertTrue(engine.tabStore.closedTabsBySpace.isEmpty)
+        XCTAssertFalse(engine.canReopenClosedTab)
+    }
+
+    func testA79ClosingAuthCallbackOrCredentialTabInEngineDoesNotLeakToReopenableClosedTabs() {
+        let storage = RecordingPhase3Storage()
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engSpace = spaces[0].id
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: registry,
+                storage: storage
+            )
+        )
+
+        // 1. Auth-callback URL with query secrets must never enter reopenable closed tabs.
+        let authTab = engine.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "http://127.0.0.1:1/oauth/callback?code=secret123&id_token=jwt456&state=xyz")!,
+            title: "OAuth Callback"
+        )
+        engine.closeTab(id: authTab.id)
+        XCTAssertTrue(engine.tabStore.closedTabs(inSpace: engSpace).isEmpty)
+        XCTAssertFalse(engine.canReopenClosedTab)
+        XCTAssertNil(engine.reopenClosedTab())
+
+        // 2. Credential-bearing URL tab (even if somehow present in TabStore) must never enter closed tabs.
+        let credentialTab = engine.tabStore.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "https://user:pass@example.org/secret")!,
+            title: "Credential Page",
+            activate: true
+        )
+        engine.closeTab(id: credentialTab.id)
+        XCTAssertTrue(engine.tabStore.closedTabs(inSpace: engSpace).isEmpty)
+        XCTAssertFalse(engine.canReopenClosedTab)
+        XCTAssertNil(engine.reopenClosedTab())
+
+        // 3. Clean URL with sensitive auth title sanitizes the title in closed-tab history and on reopen.
+        let sensitiveTitleTab = engine.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "http://127.0.0.1:1/account")!,
+            title: "Bearer supersecrettoken999"
+        )
+        engine.closeTab(id: sensitiveTitleTab.id)
+
+        let closed = engine.tabStore.closedTabs(inSpace: engSpace)
+        XCTAssertEqual(closed.count, 1)
+        XCTAssertEqual(closed.first?.title, "127.0.0.1")
+        XCTAssertFalse(closed.first?.title.contains("supersecrettoken999") ?? true)
+
+        let reopened = engine.reopenClosedTab()
+        XCTAssertEqual(reopened?.url, URL(string: "http://127.0.0.1:1/account")!)
+        XCTAssertEqual(reopened?.title, "127.0.0.1")
+    }
+
+    func testA80FailedBookmarkFavoriteAndDownloadPersistenceSupportsExplicitRetryAndDiscard() async throws {
+        let storage = RecordingPhase3Storage()
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engSpace = spaces[0].id
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: registry,
+                storage: storage
+            )
+        )
+
+        // 1. Failed bookmark write surfaces unresolved failure and retries cleanly when storage recovers.
+        await storage.setFailBookmarkWriteError(StorageRuntimeError.unavailable("bookmark disk full"))
+        _ = engine.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "http://127.0.0.1:1/bm-a80")!,
+            title: "Bookmark A80"
+        )
+        engine.toggleBookmarkForCurrentTab()
+        await engine.flushPendingPersistenceWrites()
+
+        XCTAssertTrue(engine.hasUnresolvedPersistenceFailures)
+        XCTAssertEqual(engine.lastPersistenceError, "bookmark disk full")
+
+        let failedBookmarkFlush = await engine.prepareForTermination(timeoutSeconds: 2.0)
+        if case .failed(let reasons) = failedBookmarkFlush.outcome {
+            XCTAssertTrue(reasons.contains(where: { $0.contains("bookmark disk full") }))
+        } else {
+            XCTFail("Expected `.failed` termination flush while bookmark write still fails, got \(failedBookmarkFlush.outcome)")
+        }
+        XCTAssertTrue(engine.hasUnresolvedPersistenceFailures, "Failure state must remain visible until retried or discarded")
+
+        await storage.setFailBookmarkWriteError(nil)
+        let retriedBookmarkFlush = await engine.prepareForTermination(timeoutSeconds: 2.0)
+        XCTAssertEqual(retriedBookmarkFlush.outcome, .succeeded)
+        XCTAssertFalse(engine.hasUnresolvedPersistenceFailures)
+        XCTAssertNil(engine.lastPersistenceError)
+        let persistedBookmarks = try await storage.listBookmarks(spaceID: engSpace)
+        XCTAssertTrue(persistedBookmarks.contains(where: { $0.url == "http://127.0.0.1:1/bm-a80" }))
+
+        // 2. Failed Start Page favorite write surfaces unresolved failure and retries cleanly.
+        await storage.setFailFavoritesWriteError(StorageRuntimeError.unavailable("favorites readonly"))
+        engine.updateFavoriteSlot(
+            spaceID: engSpace,
+            slotIndex: 0,
+            title: "Fav A80",
+            url: "http://127.0.0.1:1/fav-a80"
+        )
+        await engine.flushPendingPersistenceWrites()
+
+        XCTAssertTrue(engine.hasUnresolvedPersistenceFailures)
+        XCTAssertEqual(engine.lastPersistenceError, "favorites readonly")
+
+        await storage.setFailFavoritesWriteError(nil)
+        let retriedFavFlush = await engine.prepareForTermination(timeoutSeconds: 2.0)
+        XCTAssertEqual(retriedFavFlush.outcome, .succeeded)
+        XCTAssertFalse(engine.hasUnresolvedPersistenceFailures)
+        let persistedFavorites = try await storage.listStartFavorites(spaceID: engSpace)
+        XCTAssertTrue(persistedFavorites.contains(where: { $0.url == "http://127.0.0.1:1/fav-a80" }))
+
+        // 3. Failed download persistence surfaces unresolved failure, retries on recovery, and supports explicit discard.
+        await storage.setFailDownloadWriteError(StorageRuntimeError.unavailable("downloads io error"))
+        let dlID = engine.downloadManager.registerDownload(
+            wkDownload: nil,
+            identity: .space(engSpace),
+            sourceOrigin: "http://127.0.0.1:1",
+            initialFilename: "report.pdf"
+        )
+        engine.downloadManager.completeDownload(id: dlID)
+        await engine.flushPendingPersistenceWrites()
+
+        XCTAssertTrue(engine.downloadManager.hasUnresolvedPersistenceFailures)
+        XCTAssertTrue(engine.hasUnresolvedPersistenceFailures)
+        XCTAssertEqual(engine.lastPersistenceError, "downloads io error")
+
+        let failedDownloadFlush = await engine.prepareForTermination(timeoutSeconds: 2.0)
+        if case .failed(let reasons) = failedDownloadFlush.outcome {
+            XCTAssertTrue(reasons.contains(where: { $0.contains("downloads io error") }))
+        } else {
+            XCTFail("Expected `.failed` termination flush while download write still fails, got \(failedDownloadFlush.outcome)")
+        }
+        XCTAssertTrue(engine.hasUnresolvedPersistenceFailures)
+
+        await storage.setFailDownloadWriteError(nil)
+        let retriedDownloadFlush = await engine.prepareForTermination(timeoutSeconds: 2.0)
+        XCTAssertEqual(retriedDownloadFlush.outcome, .succeeded)
+        XCTAssertFalse(engine.downloadManager.hasUnresolvedPersistenceFailures)
+        XCTAssertFalse(engine.hasUnresolvedPersistenceFailures)
+        let persistedDownloads = try await storage.listDownloads(spaceID: engSpace)
+        XCTAssertTrue(persistedDownloads.contains(where: { $0.id == dlID }))
+
+        // 4. Explicit discard clears unresolved failures across both engine and DownloadManager.
+        await storage.setFailFavoritesWriteError(StorageRuntimeError.unavailable("discardable fav error"))
+        await storage.setFailDownloadWriteError(StorageRuntimeError.unavailable("discardable dl error"))
+        engine.updateFavoriteSlot(
+            spaceID: engSpace,
+            slotIndex: 1,
+            title: "Fav Discard",
+            url: "http://127.0.0.1:1/fav-discard"
+        )
+        let dlDiscardID = engine.downloadManager.registerDownload(
+            wkDownload: nil,
+            identity: .space(engSpace),
+            sourceOrigin: "http://127.0.0.1:1",
+            initialFilename: "discard.bin"
+        )
+        engine.downloadManager.completeDownload(id: dlDiscardID)
+        await engine.flushPendingPersistenceWrites()
+
+        XCTAssertTrue(engine.hasUnresolvedPersistenceFailures)
+        XCTAssertTrue(engine.downloadManager.hasUnresolvedPersistenceFailures)
+
+        engine.discardUnresolvedPersistenceFailures()
+        XCTAssertFalse(engine.hasUnresolvedPersistenceFailures)
+        XCTAssertFalse(engine.downloadManager.hasUnresolvedPersistenceFailures)
+        XCTAssertNil(engine.lastPersistenceError)
+        XCTAssertFalse(engine.hasUnsavedNormalSessionChanges)
+    }
+
+    func testA81ReloadAndHardReloadOnUnloadedLazyTabCreatesFreshWebViewAndNavigates() async {
+        let storage = RecordingPhase3Storage()
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engSpace = spaces[0].id
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: registry,
+                storage: storage
+            )
+        )
+
+        let tabA = engine.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "http://127.0.0.1:1/lazy-reload")!,
+            title: "Lazy Reload"
+        )
+        let originalWebViewA = registry.existingWebView(for: tabA.id)
+        XCTAssertNotNil(originalWebViewA)
+
+        // Site-data clearing unloads the active WebView and marks the tab lazy without reloading.
+        let clearResult = await engine.clearCurrentSpaceData(
+            spaceID: engSpace,
+            scope: DataClearingScope(
+                clearHistory: false,
+                clearSiteData: true,
+                clearDownloads: false,
+                clearBookmarksAndFavorites: false,
+                clearSavedTabsAndPins: false
+            )
+        )
+        XCTAssertEqual(clearResult.outcome, .completeSuccess)
+        XCTAssertEqual(engine.activeTabID, tabA.id)
+        XCTAssertTrue(engine.activeTab.isPendingLazyLoad)
+        XCTAssertNil(registry.existingWebView(for: tabA.id))
+
+        // Calling `reload()` clears `isPendingLazyLoad`, creates a fresh WKWebView, and starts loading.
+        engine.reload()
+        XCTAssertFalse(engine.activeTab.isPendingLazyLoad)
+        XCTAssertTrue(engine.activeTab.isLoading)
+        let freshWebViewA = registry.existingWebView(for: tabA.id)
+        XCTAssertNotNil(freshWebViewA)
+        XCTAssertFalse(freshWebViewA === originalWebViewA)
+        XCTAssertEqual(engine.activeTab.url, URL(string: "http://127.0.0.1:1/lazy-reload")!)
+
+        // Verify `hardReload()` behaves identically on an unloaded lazy tab.
+        let tabB = engine.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "http://127.0.0.1:1/lazy-hard-reload")!,
+            title: "Lazy Hard Reload"
+        )
+        let originalWebViewB = registry.existingWebView(for: tabB.id)
+        XCTAssertNotNil(originalWebViewB)
+
+        _ = await engine.clearCurrentSpaceData(
+            spaceID: engSpace,
+            scope: DataClearingScope(
+                clearHistory: false,
+                clearSiteData: true,
+                clearDownloads: false,
+                clearBookmarksAndFavorites: false,
+                clearSavedTabsAndPins: false
+            )
+        )
+        XCTAssertEqual(engine.activeTabID, tabB.id)
+        XCTAssertTrue(engine.activeTab.isPendingLazyLoad)
+        XCTAssertNil(registry.existingWebView(for: tabB.id))
+
+        engine.hardReload()
+        XCTAssertFalse(engine.activeTab.isPendingLazyLoad)
+        XCTAssertTrue(engine.activeTab.isLoading)
+        let freshWebViewB = registry.existingWebView(for: tabB.id)
+        XCTAssertNotNil(freshWebViewB)
+        XCTAssertFalse(freshWebViewB === originalWebViewB)
+        XCTAssertEqual(engine.activeTab.url, URL(string: "http://127.0.0.1:1/lazy-hard-reload")!)
+    }
+
+    func testA82SiteDataOnlyClearingPreservesClosedTabUndoStacksAcrossSpaces() async {
+        let storage = RecordingPhase3Storage()
+        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let engSpace = spaces[0].id
+        let designSpace = spaces[1].id
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: registry,
+                storage: storage
+            )
+        )
+
+        let engClosed = engine.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "http://127.0.0.1:1/eng-undo-a82")!,
+            title: "Eng Undo"
+        )
+        engine.closeTab(id: engClosed.id)
+
+        let designClosed = engine.openNewTab(
+            in: .space(designSpace),
+            url: URL(string: "http://127.0.0.1:1/design-undo-a82")!,
+            title: "Design Undo"
+        )
+        engine.closeTab(id: designClosed.id)
+
+        // Include an auth-secret tab in Engineering so `unloadLiveWebViewsPreservingTabs` exercises TabStore rebuild.
+        _ = engine.openNewTab(
+            in: .space(engSpace),
+            url: URL(string: "http://127.0.0.1:1/oauth/callback?code=transient123")!,
+            title: "Transient OAuth"
+        )
+
+        let singleClear = await engine.clearCurrentSpaceData(
+            spaceID: engSpace,
+            scope: DataClearingScope(
+                clearHistory: false,
+                clearSiteData: true,
+                clearDownloads: false,
+                clearBookmarksAndFavorites: false,
+                clearSavedTabsAndPins: false
+            )
+        )
+        XCTAssertEqual(singleClear.outcome, .completeSuccess)
+        XCTAssertEqual(engine.tabStore.closedTabs(inSpace: engSpace).map(\.title), ["Eng Undo"])
+        XCTAssertEqual(engine.tabStore.closedTabs(inSpace: designSpace).map(\.title), ["Design Undo"])
+
+        let allSiteClear = await engine.clearAllBrowsingData(
+            scope: DataClearingScope(
+                clearHistory: false,
+                clearSiteData: true,
+                clearDownloads: false,
+                clearBookmarksAndFavorites: false,
+                clearSavedTabsAndPins: false
+            )
+        )
+        XCTAssertEqual(allSiteClear.outcome, .completeSuccess)
+        XCTAssertEqual(engine.tabStore.closedTabs(inSpace: engSpace).map(\.title), ["Eng Undo"])
+        XCTAssertEqual(engine.tabStore.closedTabs(inSpace: designSpace).map(\.title), ["Design Undo"])
+    }
+
+    func testA85IsolatedProfileEnforcesDisposableIsolationAndRemovesOnlyDisposableStores() async {
+        let isolatedRuntime = RuntimeEnvironment(
+            mode: .isolatedProfile(sessionID: UUID()),
+            identity: .expected
+        )
+        XCTAssertTrue(isolatedRuntime.isDisposableProfile)
+        XCTAssertFalse(isolatedRuntime.isRunningTests)
+        XCTAssertNotNil(isolatedRuntime.preferencesFileURL())
+        XCTAssertTrue(isolatedRuntime.storageDirectoryURL().path.contains("SequoiaDisposableProfiles"))
+
+        let registry = makeTrackedRegistry(runtime: isolatedRuntime)
+        let storage = RecordingPhase3Storage()
+        let engine = track(
+            BrowserEngine(
+                runtime: isolatedRuntime,
+                registry: registry,
+                storage: storage
+            )
+        )
+
+        XCTAssertTrue(
+            Set(engine.spaces.map(\.id)).isDisjoint(with: BrowserSpace.productionSeedIDs),
+            "Isolated profile BrowserEngine must default to disposable Space UUIDs"
+        )
+
+        let disposableSpaceA = engine.spaces[0].id
+        let disposableSpaceB = engine.spaces[1].id
+        let tabA = engine.openNewTab(
+            in: .space(disposableSpaceA),
+            url: URL(string: "http://127.0.0.1:1/isolated-a")!,
+            title: "Isolated A"
+        )
+        XCTAssertEqual(registry.trackedPersistentStoreIdentifiers, [disposableSpaceA])
+        XCTAssertTrue(registry.trackedPersistentStoreIdentifiers.isDisjoint(with: BrowserSpace.productionSeedIDs))
+        XCTAssertEqual(registry.liveWebViewCount, 1)
+        XCTAssertNotNil(registry.existingWebView(for: tabA.id))
+
+        await registry.removeAllTrackedPersistentStores()
+        XCTAssertTrue(registry.trackedPersistentStoreIdentifiers.isEmpty)
+        XCTAssertEqual(registry.liveWebViewCount, 0)
+        XCTAssertNil(registry.existingWebView(for: tabA.id))
+
+        // Verify `closeStorageForTermination()` in `.isolatedProfile` mode also cleans up disposable stores.
+        let tabB = engine.openNewTab(
+            in: .space(disposableSpaceB),
+            url: URL(string: "http://127.0.0.1:1/isolated-b")!,
+            title: "Isolated B"
+        )
+        XCTAssertEqual(registry.trackedPersistentStoreIdentifiers, [disposableSpaceB])
+        XCTAssertNotNil(registry.existingWebView(for: tabB.id))
+
+        let closeReport = await engine.closeStorageForTermination(timeoutSeconds: 2.0)
+        XCTAssertEqual(closeReport.outcome, .succeeded)
+        XCTAssertTrue(registry.trackedPersistentStoreIdentifiers.isEmpty)
+        XCTAssertEqual(registry.liveWebViewCount, 0)
+    }
+
+    func testP6WebViewConfigurationEnablesSecurityHardeningDefaultsWithoutUASpoofing() async {
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let disposableSpaceID = UUID()
+        let privateSessionID = UUID()
+
+        let spaceConfig = registry.makeWebViewConfiguration(for: .space(disposableSpaceID))
+        let privateConfig = registry.makeWebViewConfiguration(for: .privateSession(privateSessionID))
+
+        for config in [spaceConfig, privateConfig] {
+            XCTAssertTrue(
+                config.preferences.isFraudulentWebsiteWarningEnabled,
+                "Fraudulent website warning must be enabled by default (P6)"
+            )
+            XCTAssertTrue(
+                config.upgradeKnownHostsToHTTPS,
+                "Known HTTPS host upgrade must be enabled by default (P6)"
+            )
+            XCTAssertFalse(config.preferences.javaScriptCanOpenWindowsAutomatically)
+            XCTAssertTrue(config.preferences.isElementFullscreenEnabled)
+            XCTAssertTrue(config.allowsAirPlayForMediaPlayback)
+            XCTAssertTrue(config.defaultWebpagePreferences.allowsContentJavaScript)
+
+            let appUA = config.applicationNameForUserAgent ?? ""
+            XCTAssertEqual(appUA, "SequoiaBrowser/\(AppIdentity.expected.shortVersion)")
+            XCTAssertFalse(appUA.localizedCaseInsensitiveContains("Safari"))
+            XCTAssertFalse(appUA.localizedCaseInsensitiveContains("Chrome"))
+            XCTAssertFalse(appUA.localizedCaseInsensitiveContains("Chromium"))
+        }
+
+        await registry.destroyPrivateSession(privateSessionID)
     }
 }
