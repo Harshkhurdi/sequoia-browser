@@ -4,6 +4,105 @@ Run [the documented build and test commands](OPEN_SOURCE_STACK_AND_SETUP.md#buil
 
 **Evidence rule** — Each required check needs an observed result. Mark blocked or untested items explicitly. A compiler error, concurrency warning, missing test suite, security failure or loss of user data stops advancement. A temporary website outage is separate from a failing local fixture. Review outstanding risks with the owner before the next phase.
 
+## Quick check · Independent fixture origins (Python only)
+
+Before installing Xcode, use this five-minute smoke check from the repository
+root with Python 3 and Bash. The synthetic fixture server starts two independent
+HTTP origins on `127.0.0.1`, using ports allocated by the operating system.
+The ready file contains their actual URLs; do not hard-code ports. This command
+uses only the Python standard library and shell utilities and starts no external
+service.
+
+```bash
+(
+  set -eu
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/sequoia-fixtures.XXXXXX")
+  ready="$tmp/ready.json"
+  pid=
+  cleanup() {
+    if [ -n "$pid" ]; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+    rm -rf -- "$tmp"
+  }
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  python3 native/Tests/Fixtures/fixture_server.py --ready-file "$ready" \
+    > "$tmp/server.log" 2>&1 &
+  pid=$!
+
+  for _ in {1..50}; do
+    [ -s "$ready" ] && break
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if [ ! -s "$ready" ]; then
+    echo "Fixture server did not become ready; local diagnostics:" >&2
+    cat "$tmp/server.log" >&2
+    exit 1
+  fi
+
+  python3 - "$ready" <<'PY'
+import json
+import sys
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, build_opener
+
+with open(sys.argv[1], encoding="utf-8") as ready:
+    origins = json.load(ready)
+a, b = origins["originA"], origins["originB"]
+if a == b or any(
+    urlsplit(url).scheme != "http" or urlsplit(url).hostname != "127.0.0.1"
+    for url in (a, b)
+):
+    raise SystemExit("Expected two distinct loopback origins")
+
+opener = build_opener(ProxyHandler({}))
+def fetch(origin, path):
+    with opener.open(origin + path, timeout=5) as response:
+        return response.read()
+
+fetch(a, "/page-a")
+for _ in range(2):
+    stats_a = json.loads(fetch(a, "/__stats"))
+    stats_b = json.loads(fetch(b, "/__stats"))
+    if (stats_a["totalRequests"], stats_a["requests"]) != (1, {"/page-a": 1}):
+        raise SystemExit("Unexpected request counts on A")
+    if (stats_b["totalRequests"], stats_b["requests"]) != (0, {}):
+        raise SystemExit("Unexpected request counts on B")
+print("A /page-a: 1; B /page-a: 0 (both stats reads agree)")
+PY
+)
+```
+
+Expected counts after one request to A (both reads of `/__stats` should agree):
+
+| Counter | Origin A | Origin B |
+| --- | ---: | ---: |
+| `/page-a` requests | 1 | 0 |
+| Total requests | 1 | 0 |
+
+Control requests to `/__stats` do not increment the counters. Run the
+entire block twice, allowing each run to start a fresh server and read a new
+ready file. The EXIT trap stops and waits for only the process this block
+started, then removes its temporary directory, including on failure.
+
+If the ready file is missing, the check times out or the child exits early.
+Read its local diagnostics before retrying. If startup reports an occupied
+port or another bind error, retry with a fresh server; port allocation is
+automatic. Do not stop unrelated processes or substitute a fixed port.
+In a review, report the platform, commands and count results; redact paths
+and keep raw diagnostics local.
+
+Passing this check verifies only independent fixture request counters. It
+does not exercise the native browser, WebKit filtering or real site sign-in.
+For native changes, still run `./native/Scripts/run-tests.sh` on an Apple
+Silicon Mac with Xcode as described in the
+[Mac setup guide](OPEN_SOURCE_STACK_AND_SETUP.md#build-and-test).
+
 ## Reuse checks in every phase
 
 - Read [the decision rules](AGENTS.md#reuse-before-implementation). Start with upstream tests and published behavior for the exact candidate version. Review the test runner, fixtures and scripts before executing them on the Mac. Run applicable tests locally. Record which suite ran, its revision and any unsupported cases. Keep attribution when importing test code or fixtures.
